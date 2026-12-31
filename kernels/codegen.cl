@@ -30,8 +30,8 @@ inline uint rdata_file(uint code) { return HEADERS + align_up(code, FILE_ALIGN);
 // Checks linkage and sizes the instruction table. Runs as one work-item.
 kernel void gen_size(global uint *st, uint pass, global uint *link) {
     if (st[ST_STATE] != STATE_OK) return;
-    if (link[K_ERRORS] == 0 && link[K_MAINS] != 1) link[K_ERROR] = link[K_MAINS] ? E_MANY_MAIN : E_NO_MAIN;
-    if (link[K_ERRORS] || link[K_ERROR]) {
+    if (link[L_ERRORS] == 0 && link[L_MAIN] == NONE) link[L_ERROR] = E_NO_MAIN;
+    if (link[L_ERRORS] || link[L_ERROR]) {
         st[ST_STATE] = STATE_SOURCE_ERROR;
         st[ST_PASS] = pass;
         return;
@@ -49,7 +49,7 @@ GROUP_KERNEL gen_ins(global const uint *st, global const uint *link, global cons
     if (i < STUB) {
         // main's result becomes the argument of exit().
         o = OP_SUB_RSP + i;
-        if (o == OP_CALL) target[i] = STUB + PER_FUNC * link[K_MAIN];
+        if (o == OP_CALL) target[i] = STUB + PER_FUNC * link[L_MAIN];
     } else {
         uint f = (i - STUB) / PER_FUNC;
         o = OP_MOV_EAX_IMM + (i - STUB) % PER_FUNC;

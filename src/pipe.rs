@@ -1,0 +1,157 @@
+//! Builds a pipeline from named tables and passes.
+//!
+//! Kernel arguments are written as a space-separated list of table names and
+//! integers, in kernel parameter order. `st` is the status block.
+use crate::{gpu::*, prims::*};
+use std::collections::HashMap;
+
+const MAX_SIZES: usize = 1024;
+
+pub struct Pipe {
+    pub gpu: Gpu,
+    st: StatusBlock,
+    rec: Recorder,
+    tables: HashMap<&'static str, Buffer>,
+    caps: [u32; SLOTS],
+    sizes: Buffer,
+    used: usize,
+    /// Slots whose group count is already in `sizes`.
+    sized: HashMap<u32, usize>,
+    // Scratch buffers must live until the command list has run.
+    scans: Vec<Scan>,
+    compacts: Vec<Compact>,
+    sorts: Vec<Sort>,
+}
+
+fn arg_list<'a>(st: &'a StatusBlock, tables: &'a HashMap<&'static str, Buffer>, list: &str) -> Vec<Arg<'a>> {
+    list.split_whitespace()
+        .map(|a| match a.parse::<u32>() {
+            Ok(v) => Arg::U32(v),
+            _ if a == "st" => Arg::Buf(&st.buf),
+            _ => Arg::Buf(tables.get(a).unwrap_or_else(|| panic!("no table named {a}"))),
+        })
+        .collect()
+}
+
+impl Pipe {
+    /// `counts` gives the item counts known before the pipeline starts.
+    pub fn new(gpu: &Gpu, caps: &[u32; SLOTS], counts: &[(u32, usize)]) -> Result<Self> {
+        let st = StatusBlock::new(gpu)?;
+        let mut slots: Vec<_> = (0..SLOTS as u32).map(|s| (s, 0, caps[s as usize])).collect();
+        for &(slot, n) in counts { slots[slot as usize].1 = n as u32; }
+        st.reset(gpu, &slots)?;
+        Ok(Pipe {
+            gpu: gpu.clone(), st, rec: gpu.recorder()?, tables: HashMap::new(), caps: *caps,
+            sizes: gpu.alloc(3 * MAX_SIZES)?, used: 0, sized: HashMap::new(), scans: vec![], compacts: vec![], sorts: vec![],
+        })
+    }
+
+    pub fn cap(&self, slot: u32) -> usize { self.caps[slot as usize] as usize }
+    pub fn has(&self, name: &str) -> bool { self.tables.contains_key(name) }
+    pub fn get(&self, name: &str) -> &Buffer {
+        self.tables.get(name).unwrap_or_else(|| panic!("no table named {name}"))
+    }
+    pub fn add(&mut self, name: &'static str, buffer: Buffer) {
+        assert!(self.tables.insert(name, buffer).is_none(), "table {name} exists");
+    }
+    /// Allocates tables with `width` bytes for each item of `slot`.
+    pub fn tables(&mut self, slot: u32, width: usize, names: &'static str) -> Result<()> {
+        for name in names.split_whitespace() {
+            let b = self.gpu.alloc_bytes(self.cap(slot) * width)?;
+            self.add(name, b);
+        }
+        Ok(())
+    }
+
+    /// Runs a kernel as one work-item. The kernel must check the state itself.
+    pub fn one(&mut self, kernel: &'static str, args: &str) -> Result<()> {
+        let a = arg_list(&self.st, &self.tables, args);
+        self.rec.single(kernel, &a)
+    }
+
+    /// Declares that a pass changed the item count of `slot`.
+    pub fn resized(&mut self, slot: u32) { self.sized.remove(&slot); }
+    /// Makes every later pass look at the pipeline state again.
+    pub fn recheck(&mut self) { self.sized.clear(); }
+
+    fn next_size(&mut self) -> usize {
+        self.used += 1;
+        assert!(self.used <= MAX_SIZES, "raise MAX_SIZES");
+        self.used - 1
+    }
+
+    /// Runs a kernel with one work-item per item of `slot`. If the slot does not
+    /// fit its tables, this and all later passes do nothing.
+    pub fn run(&mut self, slot: u32, kernel: &'static str, args: &str) -> Result<()> {
+        let i = match self.sized.get(&slot) {
+            Some(&i) => i,
+            None => {
+                let (i, pass) = (self.next_size(), self.rec.passes());
+                self.rec.single("size_pass", crate::args![&self.st.buf, pass, slot, WG, slot, &self.sizes, i as u32])?;
+                self.sized.insert(slot, i);
+                i
+            }
+        };
+        self.launch(i, kernel, args)
+    }
+
+    fn launch(&mut self, size: usize, kernel: &'static str, args: &str) -> Result<()> {
+        let a = arg_list(&self.st, &self.tables, args);
+        self.rec.sized(kernel, &self.sizes, size, &a)
+    }
+
+    /// Runs `kernel` over a group count computed by `sizer(st, sizes, index)`.
+    pub fn run_custom(&mut self, sizer: &'static str, kernel: &'static str, args: &str) -> Result<()> {
+        let i = self.next_size();
+        self.rec.single(sizer, crate::args![&self.st.buf, &self.sizes, i as u32])?;
+        self.launch(i, kernel, args)
+    }
+
+    /// Exclusive prefix sum; the total becomes the count of slot `total`.
+    pub fn scan(&mut self, slot: u32, total: u32, input: &str, output: &str) -> Result<()> {
+        let scan = Scan::new(&self.gpu, self.cap(slot))?;
+        scan.size(&mut self.rec, &self.st, slot, total)?;
+        scan.record(&mut self.rec, &self.st, slot, total, &self.tables[input], &self.tables[output])?;
+        self.scans.push(scan);
+        self.resized(total);
+        Ok(())
+    }
+
+    /// Lists the indices of items whose flag is 1. `iota` must hold 0, 1, 2...
+    pub fn compact(&mut self, slot: u32, out_slot: u32, vals: &str, flags: &str, out: &str) -> Result<()> {
+        let c = Compact::new(&self.gpu, self.cap(slot))?;
+        c.record(&mut self.rec, &self.st, slot, out_slot, &self.tables[vals], &self.tables[flags], &self.tables[out])?;
+        self.compacts.push(c);
+        self.resized(out_slot);
+        Ok(())
+    }
+
+    /// Stable in-place sort by the low `bits` (16 or 32) of `keys`.
+    /// `hist_slot` and `total` are scratch; give `hist_slot` `Sort::hist_len` capacity.
+    pub fn sort(&mut self, slot: u32, hist_slot: u32, total: u32, keys: &str, vals: &str, bits: u32) -> Result<()> {
+        let s = Sort::new(&self.gpu, self.cap(slot), hist_slot)?;
+        s.record(&mut self.rec, &self.st, slot, total, &self.tables[keys], &self.tables[vals], bits)?;
+        self.sorts.push(s);
+        self.resized(hist_slot);
+        self.resized(total);
+        Ok(())
+    }
+
+    /// Submits everything and returns the final status with the tables.
+    pub fn finish(self) -> Result<(Status, Done)> {
+        let Pipe { gpu, st, rec, tables, scans, compacts, sorts, sizes, .. } = self;
+        let cmds = rec.finish()?;
+        cmds.run()?;
+        drop((scans, compacts, sorts, sizes)); // not before the run
+        if gpu.profiling() { cmds.print_profile()?; }
+        Ok((st.read(&gpu)?, Done { gpu, tables }))
+    }
+}
+
+/// Tables of a pipeline that has run.
+pub struct Done { gpu: Gpu, tables: HashMap<&'static str, Buffer> }
+
+impl Done {
+    pub fn bytes(&self, name: &str, len: usize) -> Result<Vec<u8>> { self.gpu.read_bytes(&self.tables[name], len) }
+    pub fn words(&self, name: &str, len: usize) -> Result<Vec<u32>> { self.gpu.read(&self.tables[name], len) }
+}

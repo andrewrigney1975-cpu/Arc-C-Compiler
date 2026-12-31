@@ -32,6 +32,7 @@ fn programs_return_their_constant() {
         ("int main(){return 7ULL;}", 7),
         ("int main(){return 4294967298;}", 2), // low 32 bits, as Clang does
         ("int main()<%return 5;%>", 5),
+        ("in\\\nt ma\\\r\nin(){ // c \\\n return 1;\n return 4\\\n2;}", 42),
         ("int a(){return 1;} int main(){return 2;} int b(void){return 3;}", 2),
     ].into_iter().enumerate() {
         assert_eq!(run(&format!("const{i}"), &exe(&c, &[src("t.c", text)])), want, "{text}");
@@ -51,10 +52,12 @@ fn errors_name_the_first_problem_in_each_file() {
         ("int return(){return 1;}", "t.c:1:5: error: expected a function name\n"),
         ("int main(){return 1;} @\nint x", "t.c:1:23: error: expected 'int'\n"),
         ("int a(){return 1;}\nfloat b(){return 1;}\nint c({", "t.c:2:1: error: expected 'int'\n"),
+        ("int \\\nma\\\r\nin(){\\\n\\\n\n return\\\n x;}", "t.c:7:2: error: expected an integer constant\n"),
+        ("int f(){return 1;}\nint main(){return 1;}\nint f(){return 2;}", "t.c:3:5: error: redefinition of a function\n"),
         ("int main(){return 1;} /* open", "t.c OK"),
         ("int a(){return 1;}", "error: undefined symbol 'main'\n"),
         ("", "error: undefined symbol 'main'\n"),
-        ("int main(){return 1;}int main(){return 2;}", "error: 'main' is defined more than once\n"),
+        ("int main(){return 1;}int main(){return 2;}", "t.c:1:26: error: redefinition of a function\n"),
     ] {
         match c.compile(&[src("t.c", text)]).unwrap() {
             Outcome::Errors(e) => assert_eq!(e, want, "{text}"),
@@ -103,6 +106,6 @@ fn large_inputs_grow_tables_and_stay_deterministic() {
     assert_eq!(run("big", &a), 77);
     assert!(a == exe(&c, &[src("big.c", &text)]), "output differs between runs");
     // An error at the very end must still get the right line and column.
-    let text = "int f(){return 1;}\n".repeat(300_000) + "int g(){return ;}";
+    let text: String = (0..300_000).map(|i| format!("int f{i}(){{return 1;}}\n")).collect::<String>() + "int g(){return ;}";
     assert_eq!(c.compile(&[src("big.c", &text)]).unwrap(), Outcome::Errors("big.c:300001:16: error: expected an integer constant\n".into()));
 }

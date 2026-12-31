@@ -161,3 +161,24 @@ fn long_submission_survives_the_watchdog() {
     }
     scan_case(&gpu, 1_000_003, false); // device must still work afterwards
 }
+
+/// Measures the sequential directive walk planned for the preprocessor.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn probe_sequential_walk() {
+    let gpu = Gpu::new().unwrap();
+    let (lines, names, spacing) = (100_000usize, 1u32 << 17, 40);
+    let toks = lines * spacing + 8;
+    let kind = gpu.upload_bytes(&vec![1u8; toks]).unwrap();
+    let pos = gpu.upload(&(0..toks as u32).collect::<Vec<_>>()).unwrap();
+    let val = gpu.upload(&random(toks, 5).iter().map(|v| v % names).collect::<Vec<_>>()).unwrap();
+    let line = gpu.upload(&(0..lines).map(|i| (i * spacing) as u32).collect::<Vec<_>>()).unwrap();
+    let (table, out) = (gpu.upload(&vec![0; names as usize]).unwrap(), gpu.alloc(1).unwrap());
+    let st = StatusBlock::new(&gpu).unwrap();
+    let mut r = gpu.recorder().unwrap();
+    r.single("probe_walk", args![&st.buf, &kind, &pos, &val, &line, lines as u32, &table, &out]).unwrap();
+    let c = r.finish().unwrap();
+    let t = Instant::now();
+    c.run().unwrap();
+    println!("{lines} directive lines: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+}

@@ -1,7 +1,7 @@
 use arccc::{compile::*, gpu::{Error, Gpu, Result, State, StatusBlock}, prims::*};
 use std::time::Instant;
 
-const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe]
+const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe] [--time]
        arccc --tokens FILE.c...   print the token table
        arccc bench                time the GPU primitives";
 
@@ -21,10 +21,12 @@ fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Er
     if dump { args.remove(0); }
     let mut out = None;
     let mut files = vec![];
+    let mut time = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-o" => out = Some(it.next().ok_or("-o needs a file name")?),
+            "--time" => time = true,
             _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}").into()),
             _ => files.push(a),
         }
@@ -37,6 +39,7 @@ fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Er
     if total > MAX_SOURCE { return Err(format!("input is {total} bytes; the limit is {MAX_SOURCE}").into()); }
 
     let compiler = Compiler::new()?;
+    compiler.set_profiling(time);
     if dump {
         let mut text = String::new();
         for t in compiler.tokens(&sources)? { text += &format!("{} {} {}\n", t.kind, t.pos, t.len); }

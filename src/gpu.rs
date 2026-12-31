@@ -40,6 +40,7 @@ struct Device {
     queue: Handle,
     modules: Vec<Handle>,
     kernels: RefCell<HashMap<&'static str, Handle>>,
+    profiling: std::cell::Cell<bool>,
 }
 
 impl Drop for Device {
@@ -81,7 +82,7 @@ impl Gpu {
         ze!(zeDeviceGet(driver, &mut n, &mut dev))?;
         let mut ctx = ptr::null_mut();
         ze!(zeContextCreate(driver, &ContextDesc { stype: CONTEXT_DESC, next: ptr::null(), flags: 0 }, &mut ctx))?;
-        let mut d = Device { dev, ctx, queue: ptr::null_mut(), modules: vec![], kernels: Default::default() };
+        let mut d = Device { dev, ctx, queue: ptr::null_mut(), modules: vec![], kernels: Default::default(), profiling: Default::default() };
         let desc = QueueDesc { stype: QUEUE_DESC, next: ptr::null(), ordinal: 0, index: 0, flags: 0, mode: 0, priority: 0 };
         ze!(zeCommandQueueCreate(ctx, dev, &desc, &mut d.queue))?;
         for (_, native, spirv) in modules::MODULES {
@@ -94,6 +95,10 @@ impl Gpu {
         }
         Ok(Gpu(Rc::new(d)))
     }
+
+    /// Makes later recorders collect a timestamp for every pass.
+    pub fn set_profiling(&self, on: bool) { self.0.profiling.set(on); }
+    pub fn profiling(&self) -> bool { self.0.profiling.get() }
 
     fn kernel(&self, name: &'static str) -> Result<Handle> {
         if let Some(k) = self.0.kernels.borrow().get(name) { return Ok(*k); }
@@ -171,7 +176,7 @@ impl Gpu {
         let desc = ListDesc { stype: LIST_DESC, next: ptr::null(), ordinal: 0, flags: 0 };
         let mut list = ptr::null_mut();
         ze!(zeCommandListCreate(self.0.ctx, self.0.dev, &desc, &mut list))?;
-        Ok(Recorder { gpu: self.clone(), list, passes: 0 })
+        Ok(Recorder { gpu: self.clone(), list, passes: 0, profile: if self.profiling() { Some(Profile::default()) } else { None } })
     }
 }
 
@@ -187,7 +192,21 @@ pub const WG: u32 = 256;
 
 /// Records passes into one command list. Buffers used by a recorded pass must
 /// outlive the resulting `Commands`.
-pub struct Recorder { gpu: Gpu, list: Handle, passes: u32 }
+pub struct Recorder { gpu: Gpu, list: Handle, passes: u32, profile: Option<Profile> }
+
+/// One timestamp event per pass.
+#[derive(Default)]
+struct Profile { pools: Vec<Handle>, events: Vec<(&'static str, Handle)> }
+const POOL: usize = 256;
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, e) in &self.events { zeEventDestroy(*e); }
+            for p in &self.pools { zeEventPoolDestroy(*p); }
+        }
+    }
+}
 
 impl Recorder {
     pub fn passes(&self) -> u32 { self.passes }
@@ -205,32 +224,49 @@ impl Recorder {
         Ok(k)
     }
 
+    /// The event a pass should signal, or null when not profiling.
+    fn event(&mut self, name: &'static str) -> Result<Handle> {
+        let Some(p) = &mut self.profile else { return Ok(ptr::null_mut()) };
+        let index = p.events.len() % POOL;
+        if index == 0 {
+            let desc = EventPoolDesc { stype: EVENT_POOL_DESC, next: ptr::null(), flags: 1 | 4, count: POOL as u32 };
+            let mut pool = ptr::null_mut();
+            ze!(zeEventPoolCreate(self.gpu.0.ctx, &desc, 0, ptr::null_mut(), &mut pool))?;
+            p.pools.push(pool);
+        }
+        let desc = EventDesc { stype: EVENT_DESC, next: ptr::null(), index: index as u32, signal: 0, wait: 0 };
+        let mut e = ptr::null_mut();
+        ze!(zeEventCreate(*p.pools.last().unwrap(), &desc, &mut e))?;
+        p.events.push((name, e));
+        Ok(e)
+    }
+
     fn barrier(&self) -> Result<()> {
         ze!(zeCommandListAppendBarrier(self.list, ptr::null_mut(), 0, ptr::null_mut()))
     }
 
     /// Runs a kernel as a single work-item.
     pub fn single(&mut self, name: &'static str, args: &[Arg]) -> Result<()> {
-        let k = self.bind(name, 1, args)?;
+        let (k, e) = (self.bind(name, 1, args)?, self.event(name)?);
         let one = GroupCount { x: 1, y: 1, z: 1 };
-        ze!(zeCommandListAppendLaunchKernel(self.list, k, &one, ptr::null_mut(), 0, ptr::null_mut()))?;
+        ze!(zeCommandListAppendLaunchKernel(self.list, k, &one, e, 0, ptr::null_mut()))?;
         self.barrier()
     }
 
     /// Runs a kernel over a group count fixed at record time.
     pub fn fixed(&mut self, name: &'static str, groups: u32, args: &[Arg]) -> Result<()> {
-        let k = self.bind(name, WG, args)?;
+        let (k, e) = (self.bind(name, WG, args)?, self.event(name)?);
         let n = GroupCount { x: groups, y: 1, z: 1 };
-        ze!(zeCommandListAppendLaunchKernel(self.list, k, &n, ptr::null_mut(), 0, ptr::null_mut()))?;
+        ze!(zeCommandListAppendLaunchKernel(self.list, k, &n, e, 0, ptr::null_mut()))?;
         self.barrier()
     }
 
     /// Runs a kernel over the group count the GPU wrote to entry `index` of `sizes`.
     pub fn sized(&mut self, name: &'static str, sizes: &Buffer, index: usize, args: &[Arg]) -> Result<()> {
         assert!((index + 1) * 3 <= sizes.len);
-        let k = self.bind(name, WG, args)?;
+        let (k, e) = (self.bind(name, WG, args)?, self.event(name)?);
         let at = unsafe { sizes.ptr.cast::<GroupCount>().add(index) };
-        ze!(zeCommandListAppendLaunchKernelIndirect(self.list, k, at, ptr::null_mut(), 0, ptr::null_mut()))?;
+        ze!(zeCommandListAppendLaunchKernelIndirect(self.list, k, at, e, 0, ptr::null_mut()))?;
         self.barrier()
     }
 
@@ -251,6 +287,27 @@ impl Commands {
         let mut list = self.0.list;
         ze!(zeCommandQueueExecuteCommandLists(q, 1, &mut list, ptr::null_mut()))?;
         ze!(zeCommandQueueSynchronize(q, u64::MAX))
+    }
+
+    /// Prints GPU time per kernel, slowest first.
+    pub fn print_profile(&self) -> Result<()> {
+        const TICK_MS: f64 = 52.0833e-6; // reported by the A770
+        let Some(p) = &self.0.profile else { return Ok(()) };
+        let mut by_name: HashMap<&str, (u32, f64)> = HashMap::new();
+        let (mut first, mut last) = (u64::MAX, 0);
+        for (name, e) in &p.events {
+            let mut t = Timestamps::default();
+            ze!(zeEventQueryKernelTimestamp(*e, &mut t))?;
+            (first, last) = (first.min(t.start), last.max(t.end));
+            let row = by_name.entry(name).or_default();
+            row.0 += 1;
+            row.1 += t.end.saturating_sub(t.start) as f64 * TICK_MS;
+        }
+        let mut rows: Vec<_> = by_name.into_iter().collect();
+        rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+        eprintln!("GPU time {:.2} ms in {} passes", last.saturating_sub(first) as f64 * TICK_MS, p.events.len());
+        for (name, (n, ms)) in rows.iter().take(25) { eprintln!("{ms:>9.3} ms {n:>4} x {name}"); }
+        Ok(())
     }
 }
 

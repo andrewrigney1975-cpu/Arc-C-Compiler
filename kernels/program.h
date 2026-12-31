@@ -11,6 +11,11 @@
 #define S_CODE 7    // machine code bytes
 #define S_OUT 8     // executable bytes
 #define S_DIAG 9    // diagnostic text bytes
+#define S_RAW 10    // source bytes before splicing
+#define S_RCHUNK 11 // CHUNK-byte pieces of raw source
+#define S_NAME 12   // slots of the name table (a power of two)
+
+#define NONE 0xffffffff
 
 #define STATE_SOURCE_ERROR 1
 #define CHUNK 256
@@ -21,6 +26,7 @@
 #define T_STR 3
 #define T_CHR 4
 #define T_BAD 5
+#define T_EOF 6      // one at the end of every file
 #define T_ELLIPSIS 0x80
 #define T_SHL_EQ 0x81
 #define T_SHR_EQ 0x82
@@ -34,6 +40,19 @@
 #define T_HASHHASH 0x8a
 #define T_REST 0xff // byte marks only: continues the current token
 
+// Keywords use letters, which are never operator codes. The order matches the
+// list in lex.cl.
+#define KW(i) ((i) < 26 ? 'a' + (i) : 'A' + (i) - 26)
+enum {
+    K_AUTO = KW(0), K_BREAK = KW(1), K_CASE = KW(2), K_CHAR = KW(3), K_CONST = KW(4), K_CONTINUE = KW(5),
+    K_DEFAULT = KW(6), K_DO = KW(7), K_DOUBLE = KW(8), K_ELSE = KW(9), K_ENUM = KW(10), K_EXTERN = KW(11),
+    K_FLOAT = KW(12), K_FOR = KW(13), K_GOTO = KW(14), K_IF = KW(15), K_INLINE = KW(16), K_INT = KW(17),
+    K_LONG = KW(18), K_REGISTER = KW(19), K_RESTRICT = KW(20), K_RETURN = KW(21), K_SHORT = KW(22),
+    K_SIGNED = KW(23), K_SIZEOF = KW(24), K_STATIC = KW(25), K_STRUCT = KW(26), K_SWITCH = KW(27),
+    K_TYPEDEF = KW(28), K_UNION = KW(29), K_UNSIGNED = KW(30), K_VOID = KW(31), K_VOLATILE = KW(32),
+    K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
+};
+
 // Error codes, turned into text by diag.cl.
 #define E_INT 1
 #define E_NAME 2
@@ -46,13 +65,12 @@
 #define E_RBRACE 9
 #define E_RANGE 10
 #define E_NO_MAIN 11
-#define E_MANY_MAIN 12
+#define E_REDEFINED 12
 
 // Words of the `link` buffer.
-#define K_ERRORS 0
-#define K_MAINS 1
-#define K_MAIN 2
-#define K_ERROR 3
+#define L_ERRORS 0
+#define L_MAIN 2
+#define L_ERROR 3
 
 inline uint item(void) { return get_global_id(0); }
 
@@ -70,4 +88,18 @@ inline bool text_is(global const uchar *src, uint pos, uint len, constant const 
     for (uint i = 0; i < len; i++)
         if (s[i] == 0 || src[pos + i] != (uchar)s[i]) return false;
     return s[len] == 0;
+}
+
+// Line splicing and carriage returns: true if raw byte i is dropped.
+inline bool spliced_out(global const uchar *raw, uint n, uint i) {
+    uchar c = raw[i];
+    if (c == '\r') return true;
+    if (c == '\\') return (i + 1 < n && raw[i + 1] == '\n') || (i + 2 < n && raw[i + 1] == '\r' && raw[i + 2] == '\n');
+    if (c == '\n') return (i >= 1 && raw[i - 1] == '\\') || (i >= 2 && raw[i - 1] == '\r' && raw[i - 2] == '\\');
+    return false;
+}
+
+inline bool same_text(global const uchar *src, uint a, uint b, uint len) {
+    for (uint i = 0; i < len; i++) if (src[a + i] != src[b + i]) return false;
+    return true;
 }

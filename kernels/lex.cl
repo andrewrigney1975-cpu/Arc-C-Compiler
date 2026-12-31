@@ -18,6 +18,37 @@ inline ulong compose(ulong f, ulong g) {
 
 inline uint next_state(uint s, uchar c) { return apply(lex_next[lex_class[c]], s); }
 
+// ---- Splicing ---------------------------------------------------------------
+
+kernel void splice_counts(global uint *st) { COUNT(st, S_RCHUNK) = div_up(COUNT(st, S_RAW), CHUNK); }
+
+GROUP_KERNEL splice_count(global const uint *st, global const uchar *raw, global uint *first) {
+    uint c = item(), n = COUNT(st, S_RAW), kept = 0;
+    if (c >= COUNT(st, S_RCHUNK)) return;
+    for (uint i = c * CHUNK, end = min(i + CHUNK, n); i < end; i++) kept += !spliced_out(raw, n, i);
+    first[c] = kept;
+}
+
+GROUP_KERNEL splice_copy(global const uint *st, global const uchar *raw, global const uint *first, global uchar *src) {
+    uint c = item(), n = COUNT(st, S_RAW);
+    if (c >= COUNT(st, S_RCHUNK)) return;
+    uint to = first[c];
+    for (uint i = c * CHUNK, end = min(i + CHUNK, n); i < end; i++)
+        if (!spliced_out(raw, n, i)) src[to++] = raw[i];
+}
+
+// Translates file offsets from raw to spliced positions.
+GROUP_KERNEL splice_files(global const uint *st, global const uchar *raw, global const uint *first,
+                          global const uint *raw_off, global uint *file_off) {
+    uint f = item(), n = COUNT(st, S_RAW);
+    if (f >= COUNT(st, S_FILE)) return;
+    uint c = raw_off[f] / CHUNK, to = first[c];
+    for (uint i = c * CHUNK; i < raw_off[f]; i++) to += !spliced_out(raw, n, i);
+    file_off[f] = to;
+}
+
+// ---- State machine -----------------------------------------------------------
+
 kernel void lex_counts(global uint *st) {
     COUNT(st, S_CHUNK) = div_up(COUNT(st, S_SRC), CHUNK);
     COUNT(st, S_REGION) = div_up(COUNT(st, S_CHUNK), CHUNK);
@@ -107,6 +138,7 @@ inline uint operator_at(global const uchar *src, uint n, uint i) {
 inline uint classify(global const uchar *src, uint n, uint i, uint before, uint after, uint *op) {
     uchar c = src[i], next = at(src, n, i + 1);
     *op = 0;
+    if (c == 0) return T_EOF;
     switch (before) {
         case STR: case STRE: case CHR: case CHRE: return c == '\n' && after == N ? 0 : T_REST;
         case LINE: case BLOCK: case BSTAR: return 0;
@@ -168,6 +200,9 @@ GROUP_KERNEL lex_mark(global const uint *st, global const uchar *src, global con
     starts[c] = count;
 }
 
+// Exists so that its sizing pass checks the token table's capacity.
+GROUP_KERNEL lex_fit(global const uint *st) {}
+
 GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global const uint *first,
                       global uchar *tok_kind, global uint *tok_pos, global ushort *tok_len) {
     uint c = item(), n = COUNT(st, S_SRC);
@@ -183,4 +218,76 @@ GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global co
         tok_len[t] = len;
         t++;
     }
+}
+
+// ---- Names -------------------------------------------------------------------
+// Names live in an open-addressing hash table. A name's ID is its slot number.
+// Which slot a colliding name gets depends on timing, so IDs may be compared
+// for equality but must never influence output.
+
+constant char keywords[37][12] = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
+    "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
+    "while", "_Bool", "_Complex", "_Imaginary",
+};
+
+kernel void name_size(global uint *st) {
+    uint want = max(COUNT(st, S_TOK), 32u) * 2 - 1;
+    COUNT(st, S_NAME) = 1u << (32 - clz(want));
+}
+
+GROUP_KERNEL name_clear(global const uint *st, global uint *name_tok) {
+    uint s = item();
+    if (s < COUNT(st, S_NAME)) name_tok[s] = NONE;
+}
+
+GROUP_KERNEL name_intern(global const uint *st, global const uchar *src, global const uchar *kind,
+                         global const uint *pos, global const ushort *len, global uint *name_tok, global uint *val) {
+    uint t = item(), mask = COUNT(st, S_NAME) - 1;
+    if (t >= COUNT(st, S_TOK)) return;
+    val[t] = NONE;
+    if (kind[t] != T_ID) return;
+    uint h = 2166136261u, n = len[t];
+    for (uint i = 0; i < n; i++) h = (h ^ src[pos[t] + i]) * 16777619u;
+    h ^= h >> 15;
+    for (uint s = h & mask;; s = (s + 1) & mask) {
+        uint owner = name_tok[s];
+        if (owner == NONE) {
+            owner = atomic_cmpxchg((volatile global uint *)&name_tok[s], NONE, t);
+            if (owner == NONE) owner = t;
+        }
+        if (len[owner] == n && same_text(src, pos[owner], pos[t], n)) { val[t] = s; return; }
+    }
+}
+
+GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, global const uint *pos,
+                           global const ushort *len, global const uint *name_tok, global uchar *name_kind) {
+    uint s = item();
+    if (s >= COUNT(st, S_NAME)) return;
+    uint t = name_tok[s], found = T_ID;
+    if (t == NONE) return;
+    if (len[t] <= 10)
+        for (uint k = 0; k < 37; k++)
+            if (text_is(src, pos[t], len[t], keywords[k])) found = KW(k);
+    name_kind[s] = found;
+}
+
+GROUP_KERNEL name_keywords(global const uint *st, global const uint *val, global const uchar *name_kind,
+                           global uchar *kind) {
+    uint t = item();
+    if (t < COUNT(st, S_TOK) && val[t] != NONE) kind[t] = name_kind[val[t]];
+}
+
+// Probe for milestone 7: one work-item reading directive lines sequentially,
+// with one name lookup per line, as the preprocessor walk will.
+kernel void probe_walk(global const uint *st, global const uchar *kind, global const uint *pos, global const uint *val,
+                       global const uint *lines, uint count, global uint *table, global uint *result) {
+    uint sum = 0;
+    for (uint i = 0; i < count; i++) {
+        uint t = lines[i];
+        uint name = val[t + 2 + (sum & 0)]; // dependent, so reads cannot overlap
+        if (name != NONE) { sum += table[name] + pos[t] + kind[t + 1]; table[name] = i; }
+    }
+    result[0] = sum;
 }
