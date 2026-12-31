@@ -57,7 +57,7 @@ All measured on an Arc A770 16 GB. "Matches" means compared with Clang.
 
 | Test | Result |
 |---|---|
-| Random C programs, compiled and run | 3,000 of 3,000 print the same output (last long run, before the preprocessor was added) |
+| Random C programs, compiled and run | 3,000 of 3,000 print the same output |
 | Preprocessor on 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens match |
 | 23.5 MB of source, 200,000 functions | 83 ms of GPU time |
 

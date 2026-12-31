@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2026-12-31. Milestones 0 to 7 are done; milestone 8 is next.
+Status: draft 2, 2027-01-01. Milestones 0 to 7 are done; milestone 8 is next.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -473,6 +473,7 @@ including writing a PE file from the GPU.
 | M4 code is right | Random programs with arrays, pointers, initialisers, `printf` | 600 of 600 print the same output |
 | M5 code is right | Random programs with structs, bit-fields, enums, and structs passed and returned by value | 600 of 600 print the same output, including `sizeof` |
 | M6 code is right | Random programs with floating point, `switch`, `goto`, and function pointers | 2,000 of 2,000 print the same output. A later run of 3,000 found one error, in bit-field promotion, now fixed; the generator had hidden it by casting nearly every operand |
+| M7 broke nothing | 3,000 new random programs | 3,000 of 3,000 print the same output, with fused multiply-add turned off in Clang. With it on, one program differed in the last bit of a `double`; C allows both results |
 | M7 matches Clang | 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens are the same |
 | M7 matches Clang on odd input | Random macros, conditions, and redefinitions | All programs that Clang accepts match |
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |

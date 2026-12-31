@@ -4,9 +4,9 @@ Usage: python fuzz.py path/to/arccc.exe [count] [first seed]
 Programs avoid undefined behaviour: unsigned arithmetic, masked shifts, and
 guarded division. A failing program is kept and its path printed.
 Each lost device is a GPU reset, and many in quick succession can hang Windows,
-so the run pauses after one and stops after three. `arccc --time` names the pass.
+so the run stops at the first one. `arccc --time` names the pass.
 """
-import os, random, subprocess, sys, tempfile, time
+import os, random, subprocess, sys, tempfile
 CLANG = os.environ.get("ARCCC_CLANG", r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin\compiler\clang.exe")
 # Intel's Clang links against its own libraries.
 LIB = os.path.normpath(os.path.join(os.path.dirname(CLANG), "..", "..", "lib"))
@@ -202,21 +202,20 @@ def clang(args):
 def main():
     exe = os.path.abspath(sys.argv[1]); count = int(sys.argv[2]) if len(sys.argv) > 2 else 100; first = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     os.environ["TMP"] = os.environ["TEMP"] = os.path.dirname(exe) # Clang's temporary files
-    d = tempfile.mkdtemp(prefix="fuzz-", dir=os.path.dirname(exe)); bad = lost = 0
+    d = tempfile.mkdtemp(prefix="fuzz-", dir=os.path.dirname(exe)); bad = 0
     for seed in range(first, first + count):
         src = os.path.join(d, f"{seed}.c"); a, b = src[:-2] + "-a.exe", src[:-2] + "-b.exe"
         open(src, "w").write(Gen(seed).program())
+        # Fused multiply-add rounds once instead of twice. C allows it, but arccc never does it.
         for level in "-O1", "-O0": # Clang's optimiser hangs on a few programs, such as seed 202245
-            if clang(["-std=c99", level, "-ffp-model=precise", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src]): break
+            if clang(["-std=c99", level, "-ffp-model=precise", "-ffp-contract=off", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src]): break
             print(f"seed {seed}: Clang hangs at {level}", flush=True)
         else: sys.exit(f"stopped at seed {seed}: no Clang result to compare with  {src}")
         r = subprocess.run([exe, src, "-o", a], capture_output=True, text=True)
         if r.returncode:
             print(f"seed {seed}: arccc failed: {r.stderr.strip()[:200]}  {src}", flush=True); bad += 1
             if "0x70000001" in r.stderr:
-                lost += 1
-                if lost == 3: sys.exit(f"stopped at seed {seed}: the GPU was reset 3 times")
-                time.sleep(60)
+                sys.exit(f"stopped at seed {seed}: the GPU was reset")
             continue
         try: x, y = ((r.returncode, r.stdout) for r in (subprocess.run([p], timeout=20, capture_output=True) for p in (a, b)))
         except subprocess.TimeoutExpired: print(f"seed {seed}: timeout {src}", flush=True); bad += 1; continue
