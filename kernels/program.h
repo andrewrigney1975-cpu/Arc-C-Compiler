@@ -48,6 +48,15 @@ enum {
 #define L_ERRORS 0
 #define L_MAIN 2  // DCL row of main
 #define L_ERROR 3 // error without a location
+#define L_PENDING 4 // last round in which a size was still unknown
+#define L_IMPORTS 5 // imported functions
+#define L_IMPSIZE 6 // bytes of import tables at the start of .rdata
+#define L_CODE 7    // address of code offset 0; this and the rest are relative to the image
+#define L_RDATA 8
+#define L_STRS 9
+#define L_DATA 10
+#define L_BSS 11
+#define L_END 12
 
 // ---- Pass definitions --------------------------------------------------------
 // PASS(name, slot) { body } runs the body for each row `i` of `slot`.
@@ -220,6 +229,9 @@ inline uint basic_size(uint t) {
     return 8;
 }
 
+// The type narrow and wide string literals must match.
+inline uint plain_char(uint t) { return t == TY_UCHAR ? TY_CHAR : t; }
+
 // Size in bytes, or UNKNOWN for incomplete types.
 static uint size_of(const Ctx *c, uint t) {
     uint count = 1;
@@ -273,6 +285,19 @@ static uint lookup(const Ctx *c, uint name, uint t) {
     return NONE;
 }
 
+// First DCL row at or after token t.
+static uint first_dcl(const Ctx *c, uint t) {
+    uint a = 0, b = COUNT(c->st, S_DCL);
+    while (a < b) { uint mid = (a + b) / 2; if (c->dcl_tok[mid] < t) a = mid + 1; else b = mid; }
+    return a;
+}
+// The first member at or after row d of the struct whose '{' is `brace`, or NONE.
+static uint next_member(const Ctx *c, uint brace, uint d) {
+    uint n = COUNT(c->st, S_DCL), end = c->match[brace];
+    for (; d < n && c->dcl_tok[d] < end; d++) if (c->enc[c->dcl_tok[d]] == brace && c->dcl_kind[d] == D_MEMBER) return d;
+    return NONE;
+}
+
 inline uint decl_flags(const Ctx *c, uint d) { return c->dcl_ds[d] == NONE ? 0 : c->ds_flags[c->dcl_ds[d]]; }
 // True for variables that live in the image rather than in a frame.
 inline bool has_storage(const Ctx *c, uint d) {
@@ -317,6 +342,11 @@ inline uint base_operator(uint k) { return k == T_SHL_EQ ? T_SHL : k == T_SHR_EQ
 // The innermost node whose last token is p, or NONE.
 static uint innermost(const Ctx *c, uint p) {
     uint r = c->role[p];
+    if (c->kind[p] == T_STR) { // adjacent strings form one node, owned by the first
+        if (c->kind[p + 1] == T_STR) return NONE;
+        while (p && c->kind[p - 1] == T_STR) p--;
+        return c->role[p] == N_STR ? p : NONE;
+    }
     if (is_atom(r) && r != N_GROUP && r != N_LITERAL && r != N_SIZEOF_TYPE) return p;
     if (r == N_POSTINC || r == N_POSTDEC) return p;
     uint k = c->kind[p];
@@ -329,6 +359,12 @@ static uint innermost(const Ctx *c, uint p) {
     }
     return NONE;
 }
+
+// What is known about a node while compiling (cst). An address is csym (a DCL
+// row, or SYM_STR + token, or NONE) plus cval.
+enum { C_NONE, C_NUM, C_ADDR, C_PLACE }; // C_PLACE: an lvalue at a known address
+#define SYM_STR 0x80000000u
+inline bool is_num(const Ctx *c, uint t) { return c->cst[t] == C_NUM; }
 
 inline uint strip_groups(const Ctx *c, uint t) {
     while (t != NONE && c->role[t] == N_GROUP) t = c->rc[t];

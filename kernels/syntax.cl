@@ -460,7 +460,7 @@ PASS(dcl_walk, S_DCL) {
     c->dcl_kind[i] = flags & DF_TYPEDEF ? D_TYPEDEF : flags & DF_ABSTRACT ? D_ABSTRACT : flags & DF_MEMBER ? D_MEMBER
                    : flags & DF_PARAM ? D_PARAM : func ? D_FUNC : D_VAR;
     // Scope
-    uint e = c->enc[start], scope;
+    uint e = c->enc[c->ds_tok[d]], scope; // an unnamed parameter's declarator may be just the ')'
     if (flags & DF_PARAM) {
         scope = c->match[e];
         uint b = scope + 1;
@@ -499,6 +499,10 @@ PASS(sy_links, S_DCL) {
 inline bool is_def(const Ctx *c, uint d) {
     uint k = c->kind[c->dcl_end[d]];
     return c->dcl_kind[d] == D_FUNC ? k == '{' : c->dcl_kind[d] == D_VAR && k == '=';
+}
+// `int x;` at file scope defines x unless another declaration has a value.
+inline bool is_tentative(const Ctx *c, uint d) {
+    return c->dcl_kind[d] == D_VAR && c->enc[c->dcl_tok[d]] == NONE && !(decl_flags(c, d) & DF_EXTERN);
 }
 inline bool file_scope(const Ctx *c, uint d) { return c->enc[c->dcl_tok[d]] == NONE; }
 
@@ -550,7 +554,11 @@ PASS(canon_dcls, S_DCL) {
     uint t = canon(c, c->dcl_type[i]);
     if (c->dcl_kind[i] == D_PARAM) {
         uint k = rec_kind(c, t);
-        if (k == R_ARRAY) t = c->ty_child[t - TY_REC] + PTR;
+        if (k == R_ARRAY) {
+            uint rec = t - TY_REC;
+            if (rec >= c->dcl_tok[i]) c->ty_n[rec] = 0; // the size of a parameter array does not matter
+            t = c->ty_child[rec] + PTR;
+        }
         else if (k == R_FUNC) t += PTR;
     } else if (c->dcl_kind[i] == D_VAR && rec_kind(c, t) == R_FUNC) c->dcl_kind[i] = D_FUNC; // via a typedef
     c->dcl_type[i] = t;
@@ -558,7 +566,7 @@ PASS(canon_dcls, S_DCL) {
 
 // ---- Linkage -----------------------------------------------------------------
 
-PASS(link_clear, S_NAME) { c->ext_def[i] = NONE; }
+PASS(link_clear, S_NAME) { c->ext_def[i] = c->ext_tent[i] = NONE; }
 
 static bool internal(const Ctx *c, uint d, uint *def) {
     // Looks at every file-scope declaration of the name in this file.
@@ -575,7 +583,8 @@ static bool internal(const Ctx *c, uint d, uint *def) {
         uint o = c->sy_dcl[j];
         if (c->dcl_scope[o] != file_end || c->pos[c->dcl_name[o]] < start || !file_scope(c, o)) continue;
         if (decl_flags(c, o) & DF_STATIC) is_static = true;
-        if (*def == NONE || (is_def(c, o) && !is_def(c, *def))) *def = o;
+        if (*def == NONE || (is_def(c, o) && !is_def(c, *def)) ||
+            (is_tentative(c, o) && !is_def(c, *def) && !is_tentative(c, *def))) *def = o;
     }
     return is_static;
 }
@@ -597,10 +606,12 @@ PASS(link_defs, S_DCL) {
     }
     c->dcl_def[i] = NONE;
     if (is_def(c, i)) atomic_min(ATOMIC(c->ext_def[c->val[c->dcl_name[i]]]), i);
+    else if (is_tentative(c, i)) atomic_min(ATOMIC(c->ext_tent[c->val[c->dcl_name[i]]]), i);
 }
 PASS(link_uses, S_DCL) {
     if (c->dcl_def[i] != NONE || !has_linkage(c, i)) return;
     uint name = c->dcl_name[i], def = c->ext_def[c->val[name]];
+    if (def == NONE) def = c->ext_tent[c->val[name]];
     c->dcl_def[i] = def;
     if (is_def(c, i) && def != i) fail(c, name, E_REDEFINED);
     if (def == i && c->dcl_kind[i] == D_FUNC && text_is(c->src, c->pos[name], c->len[name], "main")) c->link[L_MAIN] = i;

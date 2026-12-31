@@ -53,9 +53,10 @@ impl Input {
         for (slot, n) in [
             (FILE, files), (RAW, bytes), (SRC, bytes), (RCHUNK, chunks), (CHUNK, chunks),
             (REGION, chunks.div_ceil(CHUNK_BYTES)), (TOK, tokens), (NAME, (2 * tokens).next_power_of_two()),
-            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2),
+            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16),
+            (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 128 * (files + 1)),
-            (TMP, u32::MAX as usize), (LINK, 8),
+            (TMP, u32::MAX as usize), (LINK, 16),
         ] { caps[slot as usize] = n as u32; }
         Self::derive(&mut caps);
         caps
@@ -241,6 +242,9 @@ fn resolve_types(p: &mut Pipe) -> Result<()> {
     checkpoint(p, false)
 }
 
+/// Rounds allowed for sizes that depend on other sizes. Must match kernels/expr.cl.
+const ROUNDS: u32 = 24;
+
 fn expressions(p: &mut Pipe) -> Result<()> {
     p.pass(TOK, "ex_roles", 0)?;
     p.scan(TOK, TMP, "t0", "tern")?;
@@ -251,29 +255,51 @@ fn expressions(p: &mut Pipe) -> Result<()> {
     p.pass(TOK, "ex_tree", 0)?;
     p.compact(TOK, EXPR, "t2", "t1", "ex_tok")?;
     p.pass(DCL, "init_vars", 0)?;
+    p.pass(TOK, "rec_flag", 0)?;
+    p.compact(TOK, REC, "t2", "t1", "rec_tok")?;
+    p.pass(DCL, "rec_clear", 0)?;
+    p.pass(REC, "rec_init", 0)?;
+    for round in 1..=ROUNDS { p.pass(REC, "resolve", round)?; }
+    checkpoint(p, false)?;
+    p.pass(TOK, "init_place", 0)?;
     p.pass(EXPR, "ex_types", 0)?;
+    p.pass(EXPR, "init_check", 0)?;
     checkpoint(p, false)
 }
 
 fn generate(p: &mut Pipe) -> Result<()> {
+    p.one("import_clear", "ctx 0")?;
+    p.pass(TOK, "import_uses", 0)?;
+    p.one("import_layout", "ctx 0")?;
+    p.pass(TOK, "string_sizes", 0)?;
+    p.scan(TOK, STRS, "t0", "str_off")?;
+    p.pass(DCL, "data_sizes", 0)?;
+    p.scan(DCL, DATA, "t_data", "dcl_data")?;
+    p.scan(DCL, BSS, "t_bss", "dcl_bss")?;
+    p.pass(TOK, "quiet_clear", 0)?;
+    p.pass(TOK, "quiet_ranges", 0)?;
+    p.pass(DCL, "quiet_static", 0)?;
+    p.scan(TOK, TMP, "t0", "nocode")?;
+    p.pass(TOK, "quiet", 0)?;
     p.pass(DCL, "local_size", 0)?;
-    p.scan(DCL, TMP, "dcl_size", "dcl_off")?;
+    p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
+    p.pass(TOK, "temps", 0)?;
+    p.scan(TOK, TEMPS, "t0", "tmp_off")?;
     p.pass(FUNC, "frames", 0)?;
     p.pass(DCL, "local_offsets", 0)?;
     p.pass(FUNC, "param_offsets", 0)?;
-    p.pass(TOK, "quiet_clear", 0)?;
-    p.pass(TOK, "quiet_ranges", 0)?;
-    p.scan(TOK, TMP, "t0", "nocode")?;
-    p.pass(TOK, "quiet", 0)?;
     p.pass(TOK, "slot_delta", 0)?;
     p.scan(TOK, TMP, "t1", "sd")?;
     p.pass(TOK, "frame_needs", 0)?;
     checkpoint(p, true)?;
     p.pass(TOK, "gen_code", 0)?;
     p.scan(TOK, CODE, "t0", "off")?;
-    p.one("image_size", "ctx 0")?;
+    p.one("image_layout", "ctx 0")?;
     p.pass(OUT, "image_clear", 0)?;
     p.recheck();
     p.one("image_headers", "ctx 0")?;
-    p.pass(TOK, "gen_code", 1)
+    p.pass(DCL, "data_places", 0)?;
+    p.pass(TOK, "gen_code", 1)?;
+    p.pass(TOK, "write_strings", 0)?;
+    p.pass(EXPR, "write_data", 0)
 }

@@ -1,0 +1,22 @@
+# C library functions a program may use without defining them, by DLL. Checked against
+# the exports of Windows 11. Stateful functions (stdio, heap) all come from one DLL.
+msvcrt.dll __getmainargs __iob_func _access _aligned_free _aligned_malloc _atoi64 _beginthreadex _close
+  _controlfp _ctime64 _difftime64 _endthreadex _errno _fileno _finite _fpclass _fseeki64 _getch _getcwd
+  _gmtime64 _i64toa _isatty _isnan _itoa _kbhit _localtime64 _lseek _mkdir _mktime64 _open _pclose _popen
+  _putenv _read _rotl _rotr _setjmp _setjmpex _setmode _snprintf _stat64 _strdup _stricmp _strnicmp _strtoi64
+  _strtoui64 _time64 _ultoa _unlink _vsnprintf _write abort abs acos acosf asctime asin asinf atan atan2 atan2f
+  atanf atexit atof atoi atol bsearch calloc ceil ceilf clearerr clock cos cosf cosh coshf ctime difftime div
+  exit exp expf fabs fclose feof ferror fflush fgetc fgetpos fgets floor floorf fmod fmodf fopen fprintf fputc
+  fputs fputwc fputws fread free freopen frexp fscanf fseek fsetpos ftell fwrite getc getchar getenv gets
+  gmtime isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper iswalpha iswdigit
+  iswspace isxdigit labs ldexp ldiv localeconv localtime log log10 log10f logf longjmp malloc mblen mbstowcs
+  mbtowc memchr memcmp memcpy memmove memset mktime modf modff perror pow powf printf putc putchar puts qsort
+  raise rand realloc remove rename rewind scanf setbuf setlocale setvbuf signal sin sinf sinh sinhf sprintf
+  sqrt sqrtf srand sscanf strcat strchr strcmp strcoll strcpy strcspn strerror strftime strlen strncat strncmp
+  strncpy strpbrk strrchr strspn strstr strtod strtok strtol strtoul strxfrm system tan tanf tanh tanhf time
+  tmpfile tmpnam tolower toupper towlower towupper ungetc vfprintf vprintf vsnprintf vsprintf wcscat wcscmp
+  wcscpy wcslen wcsncpy wcstombs wctomb wprintf
+ucrtbase.dll _Exit _byteswap_ulong _ftelli64 acosh asinh atanh atoll cbrt cbrtf copysign copysignf erf erfc
+  exp2 exp2f expm1 fdim fma fmaf fmax fmaxf fmin fminf hypot ilogb imaxabs isblank lgamma llabs lldiv llrint
+  llround log1p log2 log2f logb lrint lround nan nearbyint nextafter remainder remquo rint rintf round roundf
+  scalbn strtof strtoimax strtold strtoll strtoull tgamma trunc truncf

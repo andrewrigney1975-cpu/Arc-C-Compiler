@@ -1,6 +1,6 @@
 # Every pipeline table: slot (what one row describes), element type, names.
 # build.rs turns this into `struct Ctx` for kernels and TABLES for the host.
-slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR CODE OUT DIAG HIST TMP LINK TREE TREE2
+slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2
 
 LINK   uint   link
 FILE   uint   raw_off name_off name_len file_off line line_start raw_pos
@@ -12,7 +12,7 @@ CHUNK  uint   starts
 CHUNK  uchar  entry skip
 REGION ulong  region
 DIAG   uchar  names diag
-NAME   uint   name_tok name_lo name_hi ext_def
+NAME   uint   name_tok name_lo name_hi ext_def ext_tent
 NAME   uchar  name_kind
 
 # Tokens: lexical
@@ -25,12 +25,13 @@ TOK    uint   t0 t1 t2 t3
 TOK    uint   depth match enc fn up aux aux2 st_end end_in
 TOK    uchar  bk stmt lab isdecl pk
 BRK    uint   br_tok br_key
-FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_dcl
+FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_dcl
 # Declarations. t2x maps a token to the DS or DCL row starting there.
 TOK    uint   t2x use ty_child ty_n
 TOK    uchar  ty_kind
 DS     uint   ds_tok ds_end ds_flags ds_base ds_ref
 DCL    uint   dcl_tok dcl_ds dcl_name dcl_type dcl_end dcl_scope dcl_def dcl_off dcl_size
+DCL    uint   dcl_bits dcl_loc dcl_imp dcl_data dcl_bss t_data t_bss
 DCL    uchar  dcl_kind
 DCL    uint   sy_key sy_dcl sy_inv sy_link
 TREE   uint   tree
@@ -41,7 +42,14 @@ TOK    uint   tern key parent lc rc lo hi eroot ty conv
 TOK    ulong  cval
 TOK    uchar  cst
 EXPR   uint   ex_tok
+TOK    uint   csym
+# Initialisers: where the value of a whole expression goes
+TOK    uint   ini_ty ini_off ini_own ini_bits
+# Sizes and constants that depend on each other
+REC    uint   rec_tok
+REC    uchar  rec_done
 # Code generation
-TOK    uint   nocode sd off
+TOK    uint   nocode sd off str_off tmp_off
+IMP    uint   imp_slot
 TOK    ushort self_len exit_len
 OUT    uchar  out

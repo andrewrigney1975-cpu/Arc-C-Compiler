@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2026-12-31. Milestones 0 to 3 are done; milestone 4 is next.
+Status: draft 2, 2026-12-31. Milestones 0 to 4 are done; milestone 5 is next.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -336,6 +336,13 @@ Each whole expression is one work-item, which visits its nodes in evaluation ord
 and constant values. Member access is resolved in the same walk. A conversion is recorded on the operand it applies
 to. This replaces the level-by-level passes planned earlier, and has no depth limit.
 
+**Sizes and constants.** Array sizes, enumerators, struct layouts, and arrays sized by their initialiser can depend on each
+other. Each is one row of a table. A pass finishes every row whose inputs were finished in an earlier round, and
+is recorded 24 times. Rounds with nothing left to do cost about a microsecond.
+
+**Initialisers.** One work-item walks each initialiser, including omitted braces and designators, and gives every value an
+offset and a type. A very large table is therefore walked sequentially. Values may be numbers or addresses plus an offset.
+
 ## 9. Code generation
 
 ### 9.1 Registers without an allocator
@@ -371,13 +378,14 @@ The output will be roughly like `-O0` code. Later improvements, such as keeping 
 ## 10. Linking
 
 All TUs are linked in memory, with no object files. External symbols are matched by sorting on name.
-Unmatched ones are looked up in the import map, and anything still missing is an error.
+Unmatched functions are looked up in a table generated from `kernels/imports.txt`, and anything still missing is an error.
+Each import gets a small jump in `.text`, so calling and taking the address work as for any other function.
 
 The GPU writes the whole PE file: headers, `.text`, `.rdata`, `.data`, `.pdata`, and the import table. Global
-initialisers holding addresses use base relocations, or a fixed image base in the first version.
+initialisers holding addresses rely on a fixed image base, so v1 programs do not use address space randomisation.
 
 V1 programs import from `msvcrt.dll`, which exports `printf`, `malloc`, `exit`, and `__getmainargs`
-**[tested]**. The newer `ucrtbase.dll` does not export `printf`, because the SDK headers define it inline. We can move
+**[tested]**. Stateless C99 functions it lacks, such as `round` and `strtoll`, come from `ucrtbase.dll`. The newer `ucrtbase.dll` does not export `printf`, because the SDK headers define it inline. We can move
 to it once the preprocessor handles those headers. Until then, v1 ships a few small headers of its own.
 
 ## 11. Testing
@@ -426,6 +434,7 @@ including writing a PE file from the GPU.
 | Expression method is right | Against precedence climbing | 50,000 of 50,000 match |
 | Long submissions survive | 126 passes, 5.7 s, one submission | No GPU reset |
 | M3 code is right | Random programs against Clang | 400 of 400 return the same value |
+| M4 code is right | Random programs with arrays, pointers, initialisers, `printf` | 600 of 600 print the same output |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |
 | Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |

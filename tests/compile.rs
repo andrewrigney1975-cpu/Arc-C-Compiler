@@ -65,6 +65,14 @@ fn errors_name_the_first_problem_in_each_file() {
         ("int f(int a){return a;} int main(){return f(1,2);}", "1:47: error: too many arguments at '2'"),
         ("int main(){if (1) {return 1;} else else;}", "1:36: error: unexpected 'else'"),
         ("int main(){do ; whil (1);}", "1:17: error: expected 'while' before 'whil'"),
+        ("int main(){int a[0]; return 1;}", "1:19: error: invalid array size before ']'"),
+        ("int n; int main(){int a[n]; return 1;}", "1:26: error: invalid array size before ']'"),
+        ("int n; int m = n; int main(){return 1;}", "1:16: error: 'n' starts a value that is not constant"),
+        ("int a[2] = {1,2,3}; int main(){return 1;}", "1:17: error: too many values in the initialiser at '3'"),
+        ("int main(){int a[]; return 1;}", "1:16: error: the type of 'a' is incomplete"),
+        ("int main(){int a; return *a;}", "1:26: error: invalid operands for '*'"),
+        ("int main(){int a[3]; a = 0;}", "1:24: error: '=' needs something it can assign to"),
+        ("int main(){int *p = 5;}", "1:19: error: cannot convert to the type needed before '='"),
         ("int g(void); int main(){return g();}", "1:32: error: undefined symbol 'g'"),
     ] {
         assert_eq!(c.compile(&[src("t.c", text)]).unwrap(), Outcome::Errors(format!("t.c:{want}\n")), "{text}");

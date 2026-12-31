@@ -5,6 +5,7 @@ kernel void link_init(global uint *link) {
     link[L_ERRORS] = 0;
     link[L_MAIN] = NONE;
     link[L_ERROR] = 0;
+    link[L_PENDING] = 0;
 }
 
 GROUP_KERNEL diag_init(global const uint *st, global ulong *file_err, global uint *line, global uint *line_start,

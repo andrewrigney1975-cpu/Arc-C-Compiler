@@ -48,6 +48,28 @@ fn pipeline_tables(text: &str) -> (String, String) {
     (c, rust)
 }
 
+/// Generates the sorted table of importable functions from kernels/imports.txt.
+fn import_tables(text: &str) -> String {
+    let (mut dlls, mut names) = (vec![], vec![]);
+    for w in text.lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace) {
+        if w.ends_with(".dll") { dlls.push(w) } else { names.push((w, dlls.len() - 1)) }
+    }
+    names.sort();
+    let table = |items: &[&str]| {
+        let (mut at, mut offsets) = (0, String::from("0"));
+        for s in items { at += s.len(); offsets += &format!(", {at}"); }
+        (items.concat(), offsets, at)
+    };
+    let index = |n: &str| names.iter().position(|x| x.0 == n).unwrap();
+    let (chars, at, _) = table(&names.iter().map(|x| x.0).collect::<Vec<_>>());
+    let (dll_chars, dll_at, dll_len) = table(&dlls);
+    let owner: Vec<_> = names.iter().map(|x| x.1.to_string()).collect();
+    format!("#define IMPORT_COUNT {}\n#define DLL_COUNT {}\n#define DLL_NAMES_SIZE {}\n#define IMPORT_EXIT {}\n#define IMPORT_GETMAINARGS {}\n\
+        constant char import_names[] = \"{chars}\";\nconstant ushort import_at[] = {{{at}}};\nconstant uchar import_dll[] = {{{}}};\n\
+        constant char dll_names[] = \"{dll_chars}\";\nconstant ushort dll_at[] = {{{dll_at}}};\n",
+        names.len(), dlls.len(), dll_len + dlls.len(), index("exit"), index("__getmainargs"), owner.join(","))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-changed=lexgen.rs");
@@ -64,6 +86,7 @@ fn main() {
         fs::copy(&p, work.join(p.file_name().unwrap())).unwrap();
     }
     fs::write(work.join("lex_tables.h"), lex_tables()).unwrap();
+    fs::write(work.join("imports.h"), import_tables(&fs::read_to_string("kernels/imports.txt").unwrap())).unwrap();
     let (header, rust) = pipeline_tables(&fs::read_to_string("kernels/tables.txt").unwrap());
     fs::write(work.join("tables.h"), header).unwrap();
     fs::write(out.join("tables.rs"), rust).unwrap();
