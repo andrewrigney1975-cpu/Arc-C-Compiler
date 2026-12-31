@@ -345,6 +345,9 @@ to. This replaces the level-by-level passes planned earlier, and has no depth li
 other. Each is one row of a table. A pass finishes every row whose inputs were finished in an earlier round, and
 is recorded 24 times. Rounds with nothing left to do cost about a microsecond.
 
+**Bit-fields in arithmetic.** The width decides, not the declared type, as in Clang **[tested]**: under 32 bits gives `int`, 32
+bits gives `int` or `unsigned`, and wider fields keep their type. Results of `=`, `+=` and prefix `++` follow the same rule.
+
 **Structs.** Layout follows MSVC, including bit-fields, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
@@ -448,7 +451,7 @@ including writing a PE file from the GPU.
 | M3 code is right | Random programs against Clang | 400 of 400 return the same value |
 | M4 code is right | Random programs with arrays, pointers, initialisers, `printf` | 600 of 600 print the same output |
 | M5 code is right | Random programs with structs, bit-fields, enums, and structs passed and returned by value | 600 of 600 print the same output, including `sizeof` |
-| M6 code is right | Random programs with floating point, `switch`, `goto`, and function pointers | 2,000 of 2,000 print the same output |
+| M6 code is right | Random programs with floating point, `switch`, `goto`, and function pointers | 2,000 of 2,000 print the same output. A later run of 3,000 found one error, in bit-field promotion, now fixed; the generator had hidden it by casting nearly every operand |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |

@@ -512,7 +512,8 @@ static void emit_node(Out *o, uint t) {
             break;
         case N_OPASSIGN: {
             uint op = base_operator(k), b = value_type(c, x);
-            uint as = IS_PTR(ty) ? ty : op == T_SHL || op == T_SHR ? promote(ty) : common_type(ty, b);
+            uint left = field_type(ty, bits_of(c, l));
+            uint as = IS_PTR(ty) ? ty : op == T_SHL || op == T_SHR ? promote(left) : common_type(left, b);
             get(o, R8, s);
             load_part(o, R8, 0, ty, bits_of(c, l));
             convert_rax(o, ty, as);

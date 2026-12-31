@@ -27,7 +27,7 @@ fn by_ext(dir: &Path, ext: &str) -> PathBuf {
 /// Fails the build if a kernel contains a function call; see kernels/common.h.
 fn reject_calls(ocloc: &Path, bin: &Path, dir: &Path) {
     let _ = fs::remove_dir_all(dir);
-    let r = Command::new(ocloc).args(["disasm", "-device", "dg2-g10", "-file"]).arg(bin).arg("-dump").arg(dir).output().unwrap();
+    let r = Command::new(ocloc).args(["disasm", "-device", "dg2-g10", "-file"]).arg(bin).arg("-dump").arg(dir).env("TMP", dir.parent().unwrap()).env("TEMP", dir.parent().unwrap()).output().unwrap();
     assert!(r.status.success(), "cannot disassemble {}", bin.display());
     let mut kernels = 0;
     for p in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "asm")) {
@@ -123,6 +123,8 @@ fn main() {
             .current_dir(&work)
             .arg("-out_dir")
             .arg(&dir)
+            .env("TMP", &out)
+            .env("TEMP", &out)
             .output()
             .unwrap_or_else(|e| panic!("cannot run {}: {e}. Set ARCCC_OCLOC.", ocloc.display()));
         if !r.status.success() {

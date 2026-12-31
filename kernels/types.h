@@ -339,7 +339,7 @@ static void type_node(constant Ctx *c, uint t) {
             }
             bool whole = op == '%' || op == '&' || op == '|' || op == '^' || op == T_SHL || op == T_SHR;
             if (!is_arith(a) || !is_arith(b) || (whole && !(is_int(a) && is_int(b)))) break;
-            convert(c, x, op == T_SHL || op == T_SHR ? promote(b) : common_type(a, b), t);
+            convert(c, x, op == T_SHL || op == T_SHR ? promote(b) : common_type(field_type(a, bits_of(c, l)), b), t);
             return;
         }
         case N_LAND: case N_LOR:

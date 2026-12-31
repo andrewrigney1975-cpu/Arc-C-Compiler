@@ -71,7 +71,9 @@ class Gen:
         if d > 0 and s.reals and r.random() < .1:
             return f"clip({s.real(d - 1, vs)})" if r.random() < .5 else f"({s.real(d - 1, vs)} {r.choice(['<', '>', '<=', '>=', '==', '!='])} {s.real(d - 1, vs)})"
         if d > 0 and s.arrays and r.random() < .12: return s.element(d, vs)
-        if s.fields and r.random() < .15: return r.choice(s.fields)
+        if s.fields and r.random() < .15:
+            f = r.choice(s.fields) # without casts, a comparison depends on how the field was promoted
+            return f if d <= 0 or r.random() < .6 else f"({f} {r.choice(['<', '>', '<=', '>=', '==', '!='])} {r.choice(['-5', '-1', r.choice(s.fields), s.expr(d - 1, vs)])})"
         if d <= 0 or r.random() < .15: return r.choice(vs) if vs and r.random() < .7 else s.const()
         e = lambda: s.expr(d - 1, vs)
         u = lambda: f"((unsigned long long)({e()}))" if r.random() < .5 else f"((unsigned)({e()}))"
@@ -176,6 +178,7 @@ class Gen:
             for _ in range(3):
                 text += s.r.choice([f"{o} = mk{k}({o}, {s.expr(2, s.scalars)}, &{o});", f"{o} = mk{k}(mk{k}({o}, 1, &{o}), 2, &(struct s{k}){s.values(k)});",
                     f"{o}{w} {s.r.choice(['=', '+=', '|=', '^='])} (unsigned)({s.expr(2, s.scalars)});", f"{{ struct s{k} t = {s.values(k)}, *p = &t; h += (unsigned long long)(p->{w[1:]} = {s.const()}); *p = {o}; {o} = t; }}",
+                    f"{o}{w} {s.r.choice(['/= -3', '%= -5', '>>= 1', '/= 2.5'])};", f"h = h * 31 + (({o}{w} {s.r.choice(['=', '^=', '|='])} {s.const()}) {s.r.choice(['<', '>'])} -5) + sizeof(+{o}{w});",
                     f"h ^= (unsigned long long)mk{k}({o}, 3, &{o}){w};", f"{{ struct s{k} t[2] = {{{o}, {s.values(k)}}}; {o} = t[{s.expr(1, s.scalars)} ? 0 : 1]; }}"]) + "\n"
         for f, n in s.funcs:
             for _ in range(3): text += f"h = h * 31 + {f}({', '.join(s.const() for _ in range(n))});\n"
@@ -187,6 +190,15 @@ class Gen:
         for a in s.arrays: text += f'for (int i = 0; i < 8; i++) printf("{a}[%d] %lld\\n", i, (long long){a}[i]);\n'
         return text + "return (int)(h ^ (h >> 32)); }\n"
 
+def clang(args):
+    """Runs Clang; False if it hangs. Clang works in a child process, which must be stopped with it."""
+    p = subprocess.Popen([CLANG, *args])
+    try: code = p.wait(60)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True); p.wait(); return False
+    if code: sys.exit(f"Clang failed: {args[-1]}")
+    return True
+
 def main():
     exe = os.path.abspath(sys.argv[1]); count = int(sys.argv[2]) if len(sys.argv) > 2 else 100; first = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     os.environ["TMP"] = os.environ["TEMP"] = os.path.dirname(exe) # Clang's temporary files
@@ -194,7 +206,10 @@ def main():
     for seed in range(first, first + count):
         src = os.path.join(d, f"{seed}.c"); a, b = src[:-2] + "-a.exe", src[:-2] + "-b.exe"
         open(src, "w").write(Gen(seed).program())
-        subprocess.run([CLANG, "-std=c99", "-O1", "-ffp-model=precise", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src], check=True)
+        for level in "-O1", "-O0": # Clang's optimiser hangs on a few programs, such as seed 202245
+            if clang(["-std=c99", level, "-ffp-model=precise", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src]): break
+            print(f"seed {seed}: Clang hangs at {level}", flush=True)
+        else: sys.exit(f"stopped at seed {seed}: no Clang result to compare with  {src}")
         r = subprocess.run([exe, src, "-o", a], capture_output=True, text=True)
         if r.returncode:
             print(f"seed {seed}: arccc failed: {r.stderr.strip()[:200]}  {src}", flush=True); bad += 1
@@ -204,8 +219,8 @@ def main():
                 time.sleep(60)
             continue
         try: x, y = ((r.returncode, r.stdout) for r in (subprocess.run([p], timeout=20, capture_output=True) for p in (a, b)))
-        except subprocess.TimeoutExpired: print(f"seed {seed}: timeout {src}"); bad += 1; continue
-        if x != y: print(f"seed {seed}: output differs  {src}"); bad += 1
+        except subprocess.TimeoutExpired: print(f"seed {seed}: timeout {src}", flush=True); bad += 1; continue
+        if x != y: print(f"seed {seed}: output differs  {src}", flush=True); bad += 1
         else: [os.remove(p) for p in (src, a, b)]
     print(f"{count - bad} of {count} programs match"); sys.exit(bad > 0)
 main()

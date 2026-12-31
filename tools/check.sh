@@ -2,6 +2,10 @@
 # Runs everything that must pass before a commit. Usage: tools/check.sh [random programs]
 set -e
 cd "$(dirname "$0")/.."
+# Keep temporary files next to the build instead of on the system drive.
+mkdir -p target/tmp
+TMP="$(pwd -W 2>/dev/null || pwd)/target/tmp"
+export TMP TEMP="$TMP"
 cargo build --release
 cargo test --no-fail-fast
 python tools/fuzz.py target/release/arccc.exe "${1:-200}" "${2:-1}"

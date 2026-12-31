@@ -398,13 +398,23 @@ static bool by_address(constant Ctx *c, uint ty) {
     return n > 8 || (n & (n - 1));
 }
 
+// The type in which arithmetic reads a member of type ty. As in Clang and GCC, the
+// width of a bit-field decides, even for a declared type that is wider than int.
+inline uint field_type(uint ty, uint bits) {
+    return !bits || ty < TY_INT || bits >> 8 > 32 ? ty : bits >> 8 == 32 && (ty & 1) == (TY_UINT & 1) ? TY_UINT : TY_INT;
+}
+
 // The type of node t once used as a value: arrays and functions become pointers.
 static uint value_type(constant Ctx *c, uint t) {
-    if (c->ty[t] == TY_UINT || c->ty[t] == TY_ULONG) { // narrow unsigned bit-fields promote to int
-        uint bits = bits_of(c, t);
-        if (bits && bits >> 8 < 32 && c->ld[strip_groups(c, t)]) return TY_INT;
+    uint ty = c->ty[t];
+    if (is_int(ty) && ty >= TY_INT) {
+        uint s = strip_groups(c, t), r = c->role[s], field = NONE;
+        if (r == N_DOT || r == N_ARROW) field = c->ld[s] ? s : NONE;
+        else if (r == N_ASSIGN || r == N_OPASSIGN) field = c->lc[s];
+        else if (r == N_PREINC || r == N_PREDEC) field = c->rc[s];
+        return field == NONE ? ty : field_type(ty, bits_of(c, field));
     }
-    uint ty = c->ty[t], k = rec_kind(c, ty);
+    uint k = rec_kind(c, ty);
     return k == R_ARRAY ? c->ty_child[ty - TY_REC] + PTR : k == R_FUNC ? ty + PTR : ty;
 }
 

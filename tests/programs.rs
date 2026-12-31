@@ -29,7 +29,7 @@ fn programs_behave_as_with_clang() {
         } else { vec![path] };
         files.sort();
         let (theirs, ours) = (tmp.join(format!("{name}-clang.exe")), tmp.join(format!("{name}-arccc.exe")));
-        let r = Command::new(clang()).args(["-std=c99", "-O0", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-o"]).arg(&theirs).arg("-L").arg(clang().join(r"..\..\..\lib")).args(&files).arg("-llegacy_stdio_definitions").output().unwrap();
+        let r = Command::new(clang()).env("TMP", &tmp).env("TEMP", &tmp).args(["-std=c99", "-O0", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-o"]).arg(&theirs).arg("-L").arg(clang().join(r"..\..\..\lib")).args(&files).arg("-llegacy_stdio_definitions").output().unwrap();
         assert!(r.status.success(), "Clang rejects {name}:\n{}", String::from_utf8_lossy(&r.stderr));
         let sources: Vec<_> = files.iter().map(|p| Source { name: p.display().to_string(), bytes: fs::read(p).unwrap() }).collect();
         match c.compile(&sources).unwrap() {
