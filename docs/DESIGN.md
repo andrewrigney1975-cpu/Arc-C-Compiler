@@ -1,0 +1,445 @@
+# arccc: a C compiler that runs on the GPU
+
+Status: draft 2, 2026-12-31. Milestone 0 is done; milestone 1 is next.
+
+Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
+Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
+
+## 1. Decisions
+
+| # | Decision |
+|---|---|
+| D1 | The compiler runs on the GPU. The programs it produces are Windows x86-64 `.exe` files that run on the CPU. |
+| D2 | The host program loads files, submits work, and saves output. It contains no knowledge of C. |
+| D3 | The language is a C99 subset first. Data layouts must allow the full preprocessor later. |
+| D4 | Priorities, in order: throughput on large inputs, C coverage, quality of generated code. |
+| D5 | The host is Rust. The compiler is OpenCL C kernels, run through Level Zero. |
+| D6 | The project is named `arccc`. |
+| D7 | V1 diagnostics report only the first error in each file, with line and column. |
+| D8 | Strictly C99 until M7. No GNU or MSVC extensions before then. |
+
+**Not goals for v1:** optimised output, C11 and later, inline assembly, debug info, `.obj`/`.lib`
+files, `windows.h`, and beating CPU compilers on one small file.
+
+## 2. Target machine
+
+Intel Arc A770 16 GB (Xe-HPG), driver 32.0.101.9261.
+
+| Property | Value | Consequence |
+|---|---|---|
+| Subgroup sizes | 8, 16, 32 | Kernels state their size explicitly. Default is 16. |
+| Workgroup / local memory | 1024 items / 64 KB | Lookup tables must fit in local memory. |
+| Largest single allocation | just under 4 GiB | Offsets are 32-bit. Data is stored in separate columns. |
+| Sequential copy | 55 G items/s | Streaming passes are nearly free. |
+| Random gather / scattered atomic | 4.1 / 1.7 G items/s | Sort for locality. Avoid pointer chasing. |
+| Independent subgroup forward progress | not reported | No spin-waiting between threads. |
+| Native `double` | no | Constant folding of `double` needs software floating point. |
+
+64-bit integers work, but we treat them as slow **[estimate]**. Hot kernels use `uint2`.
+
+## 3. Execution model
+
+### 3.1 One submission
+
+The host builds one Level Zero command list containing every pass and submits it once.
+Each pass is a pair:
+
+1. A **sizing kernel** (one work-item) reads the counts from earlier passes and writes the next group count.
+2. A **work kernel** is launched indirectly with that group count.
+
+A barrier follows each. A chain of 400 near-empty dispatches with 400 barriers took 0.44-0.48 ms and
+gave correct results **[tested]**, so fixed overhead is about 1.2 us per dispatch. Sizing kernels
+can write the counts for several later passes at once when those are already known.
+
+### 3.2 Loops
+
+A command list cannot branch. Data-dependent loops (macro rounds, tree levels) are recorded a fixed
+number of times. Once there is no work left, the sizing kernel writes a group count of zero and the
+remaining rounds do nothing. Zero-sized indirect launches work, and cost about the same as other
+near-empty ones **[tested]**. So 100 unused rounds waste roughly 0.25 ms.
+
+### 3.3 Status block
+
+Kernels cannot allocate memory or stop the pipeline. They share one status block:
+
+| Field | Meaning |
+|---|---|
+| `state` | `OK`, `SOURCE_ERROR`, `NEED_MEMORY`, `NEED_ROUNDS`, `INTERNAL_ERROR` |
+| `pass` | First pass that failed |
+| `need[]` | Required element count per buffer |
+| `count[]` | Actual element count per buffer |
+
+After a failure, every later sizing kernel writes zero. For `NEED_MEMORY` or `NEED_ROUNDS`, the host
+grows the named buffer or records more rounds, then resubmits. It does this from numbers alone, so D2
+holds. In v1 a retry restarts from the beginning.
+
+### 3.4 Kernel rules
+
+- Use reduce-then-scan for prefix sums, not decoupled look-back, which relies on other threads making progress.
+- Output order must be deterministic. Atomic append is allowed only if a sort follows.
+- No single kernel should run longer than 100 ms. Windows resets a GPU that stops responding
+  (about 2 s by default), so long sequential work must save its state and resume in a later dispatch.
+- Shared primitives: scan, segmented scan, compact, radix sort, reduce-by-key, bracket match, nearest smaller value.
+
+### 3.5 Host
+
+The host uses `ze_loader.dll` directly. Kernels are compiled at build time by `ocloc` and embedded, so
+startup avoids most of the driver's compile time (about 500 ms for a trivial OpenCL program in our test).
+
+The host uploads: source files, header trees, a file-name table, and an **import map** (a text file
+listing which DLL exports which symbol). It writes back the `.exe` bytes or the diagnostic text, both
+produced on the GPU.
+
+## 4. Data layouts
+
+### 4.1 Conventions
+
+- Every table is a struct of arrays. A row is identified by its `u32` index.
+- `0xFFFFFFFF` means "none".
+- Tables are stored in source order unless stated otherwise. Order carries meaning, such as scope visibility.
+- All input files are compiled together. Each file or translation unit (TU) is a range within the shared tables,
+  which gives small files enough combined width to use the GPU.
+
+### 4.2 Files and source
+
+| Column | Type | Notes |
+|---|---|---|
+| `file.src_off`, `file.src_len` | u32 | Range in the source buffer |
+| `file.name_off`, `file.name_len` | u32 | Range in the name buffer |
+| `src.byte` | u8 | All files joined, each ending in an added newline |
+
+### 4.3 Tokens
+
+| Column | Type | Notes |
+|---|---|---|
+| `tok.kind` | u8 | Identifier, number, string, char, one per punctuator, one per keyword |
+| `tok.flags` | u8 | First on line, preceded by space, wide literal, error |
+| `tok.pos` | u32 | Byte offset in the source; file and line are derived from it only for diagnostics |
+| `tok.len` | u16 | Longer tokens set a flag, and their length is recomputed from the source |
+| `tok.val` | u32 | Name ID for identifiers; index into the literal table otherwise |
+
+That is 12 bytes per token. The preprocessor adds `tok.hide` (u32, hide-set ID) and `tok.origin`
+(u32, invocation ID). Both are dropped after expansion, or `origin` is kept if diagnostics need it.
+
+### 4.4 Names
+
+Identifiers are interned to dense IDs:
+
+1. Hash each identifier to 64 bits.
+2. Radix sort by hash, and mark where the hash changes.
+3. Compare the bytes of neighbours with equal hashes. A real collision sets `INTERNAL_ERROR`, and the
+   host resubmits with a different hash seed.
+4. A scan over the marks gives the name ID.
+
+Keywords, directive names, and built-in names are added as an extra file placed first, so their IDs come
+from a known table.
+
+### 4.5 Syntax tree
+
+| Column | Type | Notes |
+|---|---|---|
+| `node.kind` | u8 | |
+| `node.parent` | u32 | |
+| `node.sib` | u16 | Position among siblings; overflow is a source error in v1 |
+| `node.depth` | u16 | |
+| `node.tok` | u32 | Token that created the node |
+| `node.type` | u32 | Type ID, filled in later |
+| `node.data` | u32 | Symbol, constant, or field offset |
+
+Nodes are finally ordered by post-order position, so a subtree is one contiguous range. A second index
+sorted by `(depth, position)` drives passes that work level by level.
+
+### 4.6 Symbols, scopes, and types
+
+| Table | Columns |
+|---|---|
+| `sym` | name, namespace, scope, live start, live end, type, storage class, address |
+| `scope` | parent, first token, end token, function |
+| `type` | kind and qualifiers, child type, extra (array length, parameter list, or struct ID), size, alignment |
+| `member` | struct ID, name, type, offset |
+
+Types are interned the same way as names, so two types are identical exactly when their IDs match.
+
+### 4.7 Instructions
+
+| Column | Type | Notes |
+|---|---|---|
+| `ins.op` | u16 | Machine operation and operand size |
+| `ins.regs` | u16 | Up to three 4-bit registers, plus flags |
+| `ins.imm` | u32 | Immediate, frame offset, or constant index |
+| `ins.target` | u32 | Branch label, symbol, or none |
+| `ins.off` | u32 | Final byte offset, filled by a scan |
+
+### 4.8 Memory budget
+
+Rough peak per byte of preprocessed source, assuming 5 bytes per token (Pareas's data shows the same
+ratio) and about one node and three instructions per token **[estimate]**:
+
+| Use | Bytes per source byte |
+|---|---|
+| Source and lexer temporaries | 12 |
+| Tokens, including preprocessor columns | 4 |
+| Nodes and their depth index | 5 |
+| Instructions | 9 |
+| Sort and scan scratch | 10 |
+| **Total** | **about 40** |
+
+The v1 limit is 64 MiB of preprocessed source, needing roughly 2.5 GB. The card should allow several
+times that.
+
+## 5. Lexer
+
+### 5.1 Overview
+
+| Pass | Work |
+|---|---|
+| L1 Splice | Drop each backslash-newline pair and `\r`, compact, and keep an offset map |
+| L2 Classify | Map each byte to one of about 20 character classes |
+| L3 Chunk | Compose the transition vectors of each 256-byte chunk |
+| L4 Scan | Scan across chunks to get each chunk's entry state |
+| L5 Replay | Rerun each chunk from its entry state, and mark token starts |
+| L6 Munch | Split runs of punctuation into the longest valid operators |
+| L7 Emit | Compact to token rows, then compute lengths and flags |
+| L8 Intern | Assign name IDs and keyword kinds |
+
+### 5.2 State machine
+
+Fourteen states:
+
+| State | Meaning | State | Meaning |
+|---|---|---|---|
+| `N` | Normal | `CHR` | Inside a char literal |
+| `SLASH` | Just read `/` | `CHRE` | After a backslash in a char literal |
+| `LINE` | Line comment | `ID` | Identifier |
+| `BLOCK` | Block comment | `NUM` | Number |
+| `BSTAR` | `*` in a block comment | `NUME` | Number, just read `e E p P` |
+| `STR` | Inside a string | `DOT` | Just read `.` |
+| `STRE` | After a backslash in a string | `DOT2` | Just read `..` |
+
+`NUME` exists because `1e+3` is one token while `1f+3` is three. The dot states separate `...` from `.5`.
+
+### 5.3 Transition vectors
+
+Each byte acts as a function from old state to new state. With 14 states of 4 bits each, that function
+fits in 56 bits, so it is stored in a `uint2`. Composing two functions is 14 small lookups:
+
+```
+compose(f, g)[s] = g[f[s]]
+```
+
+Composition is associative, so an ordinary scan finds the state at every chunk boundary without
+guessing. Pareas needs a 7.5 MB merge table for the same job. Ours is one vector per character class,
+a few hundred bytes, which fits in local memory.
+
+### 5.4 Token starts
+
+L5 knows the state before and after each byte:
+
+- **Identifier:** the state becomes `ID` from anything else.
+- **Number:** the state becomes `NUM` or `NUME` from anything else. If the previous state was `DOT` or `DOT2`, the token starts one byte earlier.
+- **String or char:** the opening quote. An `L` immediately before it is merged in.
+- **Punctuation:** a punctuation byte in normal context that does not open or close a comment or literal.
+
+### 5.5 Longest operator match
+
+`a+++++b` must split as `++ ++ +`. Each punctuation byte finds the longest operator starting there
+(1 to 4 bytes). A second small scan carries "bytes still to skip" (0 to 3). Its functions pack into
+8 bits and compose as above. A byte that arrives with skip 0 starts a token.
+
+### 5.6 Validation
+
+A Python model of this design, including chunked composition, was compared with Clang's raw token dump
+on seven Windows SDK headers and a file of awkward cases. All token starts and kinds matched across about
+200,000 tokens, after two adjustments **[tested]**:
+
+- Clang reports a token that follows a line splice at the backslash. We report its first real character.
+- Clang treats `::` as one token. C99 does not. It appeared only in C++ sections.
+
+### 5.7 Known gaps
+
+- Trigraphs are not supported.
+- `#include <...>` names are lexed as ordinary tokens. The preprocessor rebuilds them from source bytes, so names containing `//` or quotes fail.
+- Unterminated literals end at the newline and are reported as errors.
+
+## 6. Preprocessor
+
+This is the least certain part. We found no published data-parallel C preprocessor. It is built last, but
+the token layout already allows for it.
+
+**P1. Per-file structure (parallel).** Each file is lexed once. Directive lines are found, `#if` groups are
+matched by nesting depth, and each branch links to the next one.
+
+**P2. Directive walk (sequential per TU, parallel across TUs).** One work-item per TU walks only the directive
+lines. It evaluates `#if`, follows `#include`, and uses the links to skip false groups. It outputs macro events
+(define or undefine, with position) and the list of token ranges that survive. It never touches ordinary text.
+Its state is saved between dispatches to respect the 100 ms rule.
+
+**P3. Assemble (parallel).** A scan and gather join the surviving ranges into one token stream per TU.
+
+**P4. Expand (parallel rounds).** Sorting events by `(name, position)` turns each definition into a live range.
+An identifier finds its definition with one binary search. Each round then:
+
+1. finds invocations that are allowed by their hide sets;
+2. saves the raw arguments used with `#` or `##`;
+3. expands innermost invocations first;
+4. rebuilds the stream with a scan, and repeats until nothing changes.
+
+Risks: a header-heavy TU makes P2 slow, and unusual macros need many rounds. The test oracle is `clang -E`.
+
+## 7. Parser
+
+### 7.1 Brackets and statements
+
+A depth scan and a stable sort match `() [] {}`. Statement and declaration boundaries come from `;`, braces,
+and keywords at each depth. `else` attaches to the nearest unmatched `if` with the same bracket technique.
+
+### 7.2 Expressions
+
+Within one bracket group, each nested group counts as a single operand. The tree then follows from
+precedence alone:
+
+1. Give each operator the key `(precedence, position)`. Position is negated for left-associative operators, so all keys are distinct.
+2. For every operator and operand, find the nearest operator with a smaller key on each side.
+3. The parent is whichever of those two has the larger key.
+
+This is the nearest-smaller-value problem, which has known parallel solutions. Prefix operators, casts, and
+`sizeof` use the highest precedence below postfix operators. The `? ... :` pair is treated as brackets around
+its middle operand.
+
+It produced the same trees as a conventional precedence-climbing parser on 50,000 random expressions
+**[tested]**. That test covers valid expressions only. The method accepts some invalid ones, so a later check
+must reject problems such as missing operands.
+
+### 7.3 Typedefs
+
+`T * x;` is a declaration or a multiplication depending on `T`, so types must be known before expressions
+are parsed:
+
+1. Find names declared by `typedef`. The keyword makes these recognisable by syntax alone.
+2. Find declarations that start with a built-in type, `struct`, `union`, `enum`, or a storage keyword.
+3. Look up remaining identifiers at the start of statements, after `(`, and in parameter lists.
+4. Repeat if a new declaration hides a typedef name. We expect one round almost always **[estimate]** and allow four.
+
+### 7.4 Name lookup
+
+Each declaration is live from the end of its declarator to the end of its scope. After sorting by
+`(name, namespace, position)`, a use finds the nearest earlier declaration. If that one's scope has ended, it
+follows a precomputed link outward to the enclosing declaration of the same name.
+
+## 8. Types
+
+Types are assigned to expression nodes from the deepest level upward, one dispatch pair per level.
+Member access is resolved in the same pass, because it needs the type of its left side. Implicit conversions are
+recorded on the parent edge and become instructions later.
+
+Statement nesting does not add levels, because each expression tree is numbered separately. Very deep
+expressions, such as a sum with 10,000 terms, would need 10,000 levels. V1 reports an error past a fixed depth.
+
+## 9. Code generation
+
+### 9.1 Registers without an allocator
+
+Pareas's register allocator walked each function sequentially and dominated its backend time. V1 avoids that step:
+
+- Every local variable lives in the stack frame.
+- Every expression temporary gets a slot number: a left child takes its parent's slot, a right child takes the next one.
+- Slots 0 to 6 are `rbx rsi rdi r12 r13 r14 r15`. Higher slots are stack locations.
+- `rax rcx rdx r8-r11` are scratch registers within one instruction pattern.
+
+The seven slot registers are preserved across calls under the Windows x64 convention, so temporaries survive
+calls without extra work. Floating-point temporaries use `xmm6` to `xmm15` the same way.
+
+The output will be roughly like `-O0` code. Later improvements, such as keeping locals in registers, replace this one pass.
+
+### 9.2 Emission
+
+1. Each node looks up its pattern: instructions placed before, between, and after its children.
+2. A scan over the tree walk assigns instruction positions.
+3. Nodes write their instructions in parallel.
+4. A scan over instruction lengths assigns byte offsets. V1 uses 32-bit branches only, so lengths never depend on distance.
+5. Each instruction encodes its own bytes and resolves its branch target.
+
+### 9.3 Windows x64 rules
+
+- The first four arguments use registers, with 32 bytes of home space and a 16-byte aligned stack.
+- Variadic calls copy floating-point arguments into the matching integer registers.
+- Structs of 1, 2, 4, or 8 bytes pass by value. Others pass by pointer.
+- `int` and `long` are 32 bits. `long long` and pointers are 64 bits.
+- Frames larger than one page must touch each page in order.
+- Prologues follow one fixed shape, so unwind data (`.pdata`, `.xdata`) can be generated from a template.
+
+## 10. Linking
+
+All TUs are linked in memory, with no object files. External symbols are matched by sorting on name.
+Unmatched ones are looked up in the import map, and anything still missing is an error.
+
+The GPU writes the whole PE file: headers, `.text`, `.rdata`, `.data`, `.pdata`, and the import table. Global
+initialisers holding addresses use base relocations, or a fixed image base in the first version.
+
+V1 programs import from `msvcrt.dll`, which exports `printf`, `malloc`, `exit`, and `__getmainargs`
+**[tested]**. The newer `ucrtbase.dll` does not export `printf`, because the SDK headers define it inline. We can move
+to it once the preprocessor handles those headers. Until then, v1 ships a few small headers of its own.
+
+## 11. Testing
+
+- **Golden output:** compile and run each test with arccc and with the installed Clang, then compare exit code and output.
+- **Stage checks:** a debug build dumps each table. Slow, simple reference models check them, starting with the lexer and expression models already written.
+- **Generated programs:** random valid programs within the subset, compared with Clang.
+- **Determinism:** the same input must give identical bytes on repeated runs.
+- **Speed:** record time per pass from GPU timestamps, at 1 KB, 1 MB, and 64 MB. Compare against Clang `-O0`, and TinyCC if we install it.
+
+## 12. Milestones
+
+| # | Deliverable | Done when |
+|---|---|---|
+| M0 | Rust host, pass runner, status block, scan, compact, sort | Primitives match CPU results on random data up to 64 M items |
+| M1 | `int main(){return 42;}` through every stage | The `.exe` runs and returns 42 |
+| M2 | Full lexer on the GPU | Matches Clang on the SDK headers; throughput recorded |
+| M3 | Integer expressions, locals, `if`, loops, functions | Recursive Fibonacci matches Clang |
+| M4 | Pointers, arrays, strings, `printf` | Sorting and string programs match Clang |
+| M5 | Structs, unions, enums, typedefs, globals, multiple files | A multi-file program links and runs |
+| M6 | Floating point, `switch`, `goto`, function pointers, variadic functions | Random-program testing runs clean overnight |
+| M7 | Preprocessor | Matches `clang -E` token by token on our corpus |
+| M8 | Large-scale tuning | 64 MiB compiles in one submission; results published |
+
+M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,
+including writing a PE file from the GPU.
+
+### Main risks
+
+| Risk | Response |
+|---|---|
+| Preprocessor directive walk too slow | Prototype P2 alone during M2, using real headers |
+| Hundreds of small passes dominate small inputs | Merge passes; share sizing kernels; batch files |
+| Windows resets the GPU during a long submission | A 5.7 s submission of 47 ms passes survived **[tested]**. Keep each pass short |
+| Sorting slows down at large sizes | 64 M items sort at about a fifth of the 1 M rate. Investigate by M8, or sooner if name interning suffers |
+| Driver bugs in large kernels | Keep kernels small; compare with the CPU models |
+
+## 13. Evidence
+
+| Claim | Test | Result |
+|---|---|---|
+| GPU-sized passes work | 200 dependent stages, one submission | Correct; 0.48 ms |
+| Zero-sized passes are safe | 10 live rounds, then 190 empty | Correct; 0.44 ms |
+| Lexer design is right | Python model against Clang | All of about 200,000 tokens match, as qualified in 5.6 |
+| Expression method is right | Against precedence climbing | 50,000 of 50,000 match |
+| Long submissions survive | 126 passes, 5.7 s, one submission | No GPU reset |
+| Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |
+| `printf` can be imported | Looked up DLL exports | Present in `msvcrt.dll`, absent from `ucrtbase.dll` |
+
+Primitive speed, best of 8 runs including submission (`arccc bench`):
+
+| Items | Scan | Compact | 32-bit key/value sort |
+|---|---|---|---|
+| 1 Ki | 0.09 ms | 0.09 ms | 0.26 ms |
+| 1 Mi | 0.11 ms | 0.14 ms | 0.58 ms |
+| 64 Mi | 1.92 ms | 4.81 ms | 176 ms |
+
+The lexer and expression tests (`tools/models/`) are CPU models. They show that the algorithms are correct, not that they
+are fast on the GPU.
+
+**Prior work:** [Pareas](https://github.com/Snektron/pareas), with theses on its
+[front end](https://theses.liacs.nl/pdf/2020-2021-VoetterRobin.pdf) and
+[back end](https://theses.liacs.nl/pdf/2020-2021-HuijbenMarcel.pdf);
+[Co-dfns](https://scholarworks.iu.edu/dspace/items/3ab772c9-92c9-4f59-bd95-40aff99e8c7a/full);
+[gpurustc](https://github.com/danusha2345/gpurustc).

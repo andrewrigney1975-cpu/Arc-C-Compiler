@@ -1,0 +1,60 @@
+//! Compiles every kernels/*.cl file with Intel's `ocloc`. Both the native binary
+//! and the SPIR-V are embedded; the host falls back to SPIR-V if the driver
+//! rejects the native one.
+use std::{env, fs, path::{Path, PathBuf}, process::Command};
+
+fn find_ocloc() -> PathBuf {
+    if let Some(p) = env::var_os("ARCCC_OCLOC") {
+        return p.into();
+    }
+    let root = env::var_os("ONEAPI_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| r"C:\Program Files (x86)\Intel\oneAPI".into());
+    let p = root.join(r"ocloc\latest\bin\ocloc.exe");
+    if p.exists() { p } else { "ocloc".into() }
+}
+
+fn by_ext(dir: &Path, ext: &str) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == ext))
+        .unwrap_or_else(|| panic!("ocloc produced no .{ext} file in {}", dir.display()))
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-env-changed=ARCCC_OCLOC");
+    println!("cargo:rerun-if-env-changed=ONEAPI_ROOT");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let ocloc = find_ocloc();
+    let mut files: Vec<_> = fs::read_dir("kernels")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "cl"))
+        .collect();
+    files.sort();
+    let mut table = String::from("pub static MODULES: &[(&str, &[u8], &[u8])] = &[\n");
+    for f in files {
+        let name = f.file_stem().unwrap().to_str().unwrap().to_owned();
+        let dir = out.join(&name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let r = Command::new(&ocloc)
+            .args(["compile", "-device", "dg2-g10", "-options", "-cl-std=CL3.0 -I kernels -Werror", "-file"])
+            .arg(&f)
+            .arg("-out_dir")
+            .arg(&dir)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {}: {e}. Set ARCCC_OCLOC.", ocloc.display()));
+        if !r.status.success() {
+            panic!("{} failed:\n{}{}", f.display(), String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+        }
+        table += &format!(
+            "({name:?}, include_bytes!({:?}), include_bytes!({:?})),\n",
+            by_ext(&dir, "bin"), by_ext(&dir, "spv")
+        );
+    }
+    table += "];\n";
+    fs::write(out.join("modules.rs"), table).unwrap();
+}

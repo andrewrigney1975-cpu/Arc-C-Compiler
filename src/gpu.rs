@@ -1,0 +1,300 @@
+//! Device setup, buffers, and the pass recorder.
+use crate::ze::*;
+use std::{cell::RefCell, collections::HashMap, ffi::CString, fmt, ptr, rc::Rc};
+
+mod modules {
+    include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// A Level Zero call failed.
+    Driver { call: &'static str, code: u32 },
+    /// The pipeline stopped itself; see `Status`.
+    Pipeline(Status),
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Driver { call, code } => write!(f, "{call} failed with 0x{code:08x}"),
+            Error::Pipeline(s) => write!(f, "pipeline stopped: {:?} in pass {}", s.state, s.pass),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+macro_rules! ze {
+    ($f:ident($($a:expr),* $(,)?)) => {
+        match unsafe { $f($($a),*) } {
+            0 => Ok(()),
+            code => Err(Error::Driver { call: stringify!($f), code }),
+        }
+    };
+}
+
+struct Device {
+    dev: Handle,
+    ctx: Handle,
+    queue: Handle,
+    modules: Vec<Handle>,
+    kernels: RefCell<HashMap<&'static str, Handle>>,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            for k in self.kernels.get_mut().values() { zeKernelDestroy(*k); }
+            for m in &self.modules { zeModuleDestroy(*m); }
+            if !self.queue.is_null() { zeCommandQueueDestroy(self.queue); }
+            zeContextDestroy(self.ctx);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Gpu(Rc<Device>);
+
+/// Device memory holding `len` u32 elements.
+pub struct Buffer { ptr: Handle, len: usize, dev: Rc<Device> }
+
+impl Buffer {
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) { unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
+}
+
+struct Staging { ptr: Handle, dev: Rc<Device> }
+impl Drop for Staging {
+    fn drop(&mut self) { unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
+}
+
+impl Gpu {
+    pub fn new() -> Result<Gpu> {
+        ze!(zeInit(0))?;
+        let (mut n, mut driver, mut dev) = (1, ptr::null_mut(), ptr::null_mut());
+        ze!(zeDriverGet(&mut n, &mut driver))?;
+        n = 1;
+        ze!(zeDeviceGet(driver, &mut n, &mut dev))?;
+        let mut ctx = ptr::null_mut();
+        ze!(zeContextCreate(driver, &ContextDesc { stype: CONTEXT_DESC, next: ptr::null(), flags: 0 }, &mut ctx))?;
+        let mut d = Device { dev, ctx, queue: ptr::null_mut(), modules: vec![], kernels: Default::default() };
+        let desc = QueueDesc { stype: QUEUE_DESC, next: ptr::null(), ordinal: 0, index: 0, flags: 0, mode: 0, priority: 0 };
+        ze!(zeCommandQueueCreate(ctx, dev, &desc, &mut d.queue))?;
+        for (_, native, spirv) in modules::MODULES {
+            let load = |format, code: &[u8]| {
+                let desc = ModuleDesc { stype: MODULE_DESC, next: ptr::null(), format, size: code.len(), data: code.as_ptr(), flags: c"".as_ptr(), constants: ptr::null() };
+                let mut m = ptr::null_mut();
+                ze!(zeModuleCreate(ctx, dev, &desc, &mut m, ptr::null_mut())).map(|_| m)
+            };
+            d.modules.push(load(FORMAT_NATIVE, native).or_else(|_| load(FORMAT_SPIRV, spirv))?);
+        }
+        Ok(Gpu(Rc::new(d)))
+    }
+
+    fn kernel(&self, name: &'static str) -> Result<Handle> {
+        if let Some(k) = self.0.kernels.borrow().get(name) { return Ok(*k); }
+        let cname = CString::new(name).unwrap();
+        let desc = KernelDesc { stype: KERNEL_DESC, next: ptr::null(), flags: 0, name: cname.as_ptr() };
+        let mut last = Error::Driver { call: "zeKernelCreate", code: 0 };
+        for m in &self.0.modules {
+            let mut k = ptr::null_mut();
+            match ze!(zeKernelCreate(*m, &desc, &mut k)) {
+                Ok(()) => { self.0.kernels.borrow_mut().insert(name, k); return Ok(k); }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    pub fn alloc(&self, len: usize) -> Result<Buffer> {
+        let desc = DeviceMemDesc { stype: DEVICE_MEM_DESC, next: ptr::null(), flags: 0, ordinal: 0 };
+        let mut p = ptr::null_mut();
+        ze!(zeMemAllocDevice(self.0.ctx, &desc, len.max(1) * 4, 64, self.0.dev, &mut p))?;
+        Ok(Buffer { ptr: p, len, dev: self.0.clone() })
+    }
+
+    fn staging(&self, len: usize) -> Result<Staging> {
+        let desc = HostMemDesc { stype: HOST_MEM_DESC, next: ptr::null(), flags: 0 };
+        let mut p = ptr::null_mut();
+        ze!(zeMemAllocHost(self.0.ctx, &desc, len * 4, 64, &mut p))?;
+        Ok(Staging { ptr: p, dev: self.0.clone() })
+    }
+
+    pub fn write(&self, dst: &Buffer, data: &[u32]) -> Result<()> {
+        assert!(data.len() <= dst.len);
+        if data.is_empty() { return Ok(()); }
+        let s = self.staging(data.len())?;
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), s.ptr.cast(), data.len()) };
+        let r = self.recorder()?;
+        ze!(zeCommandListAppendMemoryCopy(r.list, dst.ptr, s.ptr, data.len() * 4, ptr::null_mut(), 0, ptr::null_mut()))?;
+        r.finish()?.run()
+    }
+
+    pub fn read(&self, src: &Buffer, len: usize) -> Result<Vec<u32>> {
+        assert!(len <= src.len);
+        if len == 0 { return Ok(vec![]); }
+        let s = self.staging(len)?;
+        let r = self.recorder()?;
+        ze!(zeCommandListAppendMemoryCopy(r.list, s.ptr, src.ptr, len * 4, ptr::null_mut(), 0, ptr::null_mut()))?;
+        r.finish()?.run()?;
+        Ok(unsafe { std::slice::from_raw_parts(s.ptr.cast::<u32>(), len) }.to_vec())
+    }
+
+    pub fn upload(&self, data: &[u32]) -> Result<Buffer> {
+        let b = self.alloc(data.len())?;
+        self.write(&b, data)?;
+        Ok(b)
+    }
+
+    pub fn recorder(&self) -> Result<Recorder> {
+        let desc = ListDesc { stype: LIST_DESC, next: ptr::null(), ordinal: 0, flags: 0 };
+        let mut list = ptr::null_mut();
+        ze!(zeCommandListCreate(self.0.ctx, self.0.dev, &desc, &mut list))?;
+        Ok(Recorder { gpu: self.clone(), list, passes: 0 })
+    }
+}
+
+pub enum Arg<'a> { Buf(&'a Buffer), U32(u32) }
+impl<'a> From<&'a Buffer> for Arg<'a> { fn from(b: &'a Buffer) -> Self { Arg::Buf(b) } }
+impl From<u32> for Arg<'_> { fn from(v: u32) -> Self { Arg::U32(v) } }
+
+#[macro_export]
+macro_rules! args { ($($a:expr),* $(,)?) => { &[$($crate::gpu::Arg::from($a)),*] }; }
+
+/// Work-items per group for every data-parallel kernel (`WG` in common.h).
+pub const WG: u32 = 256;
+
+/// Records passes into one command list. Buffers used by a recorded pass must
+/// outlive the resulting `Commands`.
+pub struct Recorder { gpu: Gpu, list: Handle, passes: u32 }
+
+impl Recorder {
+    pub fn passes(&self) -> u32 { self.passes }
+
+    fn bind(&mut self, name: &'static str, group: u32, args: &[Arg]) -> Result<Handle> {
+        let k = self.gpu.kernel(name)?;
+        ze!(zeKernelSetGroupSize(k, group, 1, 1))?;
+        for (i, a) in args.iter().enumerate() {
+            match a {
+                Arg::Buf(b) => ze!(zeKernelSetArgumentValue(k, i as u32, 8, (&raw const b.ptr).cast()))?,
+                Arg::U32(v) => ze!(zeKernelSetArgumentValue(k, i as u32, 4, (&raw const *v).cast()))?,
+            }
+        }
+        self.passes += 1;
+        Ok(k)
+    }
+
+    fn barrier(&self) -> Result<()> {
+        ze!(zeCommandListAppendBarrier(self.list, ptr::null_mut(), 0, ptr::null_mut()))
+    }
+
+    /// Runs a kernel as a single work-item.
+    pub fn single(&mut self, name: &'static str, args: &[Arg]) -> Result<()> {
+        let k = self.bind(name, 1, args)?;
+        let one = GroupCount { x: 1, y: 1, z: 1 };
+        ze!(zeCommandListAppendLaunchKernel(self.list, k, &one, ptr::null_mut(), 0, ptr::null_mut()))?;
+        self.barrier()
+    }
+
+    /// Runs a kernel over a group count fixed at record time.
+    pub fn fixed(&mut self, name: &'static str, groups: u32, args: &[Arg]) -> Result<()> {
+        let k = self.bind(name, WG, args)?;
+        let n = GroupCount { x: groups, y: 1, z: 1 };
+        ze!(zeCommandListAppendLaunchKernel(self.list, k, &n, ptr::null_mut(), 0, ptr::null_mut()))?;
+        self.barrier()
+    }
+
+    /// Runs a kernel over the group count the GPU wrote to entry `index` of `sizes`.
+    pub fn sized(&mut self, name: &'static str, sizes: &Buffer, index: usize, args: &[Arg]) -> Result<()> {
+        assert!((index + 1) * 3 <= sizes.len);
+        let k = self.bind(name, WG, args)?;
+        let at = unsafe { sizes.ptr.cast::<GroupCount>().add(index) };
+        ze!(zeCommandListAppendLaunchKernelIndirect(self.list, k, at, ptr::null_mut(), 0, ptr::null_mut()))?;
+        self.barrier()
+    }
+
+    pub fn finish(self) -> Result<Commands> {
+        ze!(zeCommandListClose(self.list))?;
+        Ok(Commands(self))
+    }
+}
+impl Drop for Recorder {
+    fn drop(&mut self) { unsafe { zeCommandListDestroy(self.list); } }
+}
+
+/// A finished command list, which can be submitted repeatedly.
+pub struct Commands(Recorder);
+impl Commands {
+    pub fn run(&self) -> Result<()> {
+        let q = self.0.gpu.0.queue;
+        let mut list = self.0.list;
+        ze!(zeCommandQueueExecuteCommandLists(q, 1, &mut list, ptr::null_mut()))?;
+        ze!(zeCommandQueueSynchronize(q, u64::MAX))
+    }
+}
+
+// ---- Status block (layout shared with kernels/common.h) --------------------
+
+pub const SLOTS: usize = 64;
+const COUNT: usize = 16;
+const NEED: usize = COUNT + SLOTS;
+const CAP: usize = NEED + SLOTS;
+const WORDS: usize = CAP + SLOTS;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum State { Ok, SourceError, NeedMemory, NeedRounds, InternalError }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status { pub state: State, pub pass: u32, pub count: Vec<u32>, pub need: Vec<u32> }
+
+/// GPU-side counts, capacities, and the pipeline's error state.
+pub struct StatusBlock { pub buf: Buffer }
+
+impl StatusBlock {
+    pub fn new(gpu: &Gpu) -> Result<Self> { Ok(StatusBlock { buf: gpu.alloc(WORDS)? }) }
+
+    /// Clears the state and sets (slot, count, capacity) for each entry.
+    pub fn reset(&self, gpu: &Gpu, slots: &[(u32, u32, u32)]) -> Result<()> {
+        let mut w = vec![0u32; WORDS];
+        for &(slot, count, cap) in slots {
+            w[COUNT + slot as usize] = count;
+            w[CAP + slot as usize] = cap;
+        }
+        gpu.write(&self.buf, &w)
+    }
+
+    pub fn read(&self, gpu: &Gpu) -> Result<Status> {
+        let w = gpu.read(&self.buf, WORDS)?;
+        let state = match w[0] {
+            0 => State::Ok,
+            1 => State::SourceError,
+            2 => State::NeedMemory,
+            3 => State::NeedRounds,
+            _ => State::InternalError,
+        };
+        Ok(Status { state, pass: w[1], count: w[COUNT..NEED].to_vec(), need: w[NEED..CAP].to_vec() })
+    }
+}
+
+/// Runs `attempt` until it stops asking for memory. `caps[slot]` is grown from
+/// the GPU's own numbers, so the host needs no knowledge of what a slot holds.
+pub fn run_growing<T>(caps: &mut [u32; SLOTS], mut attempt: impl FnMut(&[u32; SLOTS]) -> Result<(Status, T)>) -> Result<(Status, T)> {
+    loop {
+        let (st, out) = attempt(caps)?;
+        match st.state {
+            State::Ok => return Ok((st, out)),
+            State::NeedMemory => {
+                let mut grew = false;
+                for (c, n) in caps.iter_mut().zip(&st.need) {
+                    if n > c { *c = *n; grew = true; }
+                }
+                if !grew { return Err(Error::Pipeline(st)); }
+            }
+            _ => return Err(Error::Pipeline(st)),
+        }
+    }
+}
