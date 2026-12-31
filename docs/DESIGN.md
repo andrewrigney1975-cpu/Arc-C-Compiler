@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2026-12-31. Milestones 0 to 6 are done; milestone 7 is next.
+Status: draft 2, 2026-12-31. Milestones 0 to 7 are done; milestone 8 is next.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -64,7 +64,7 @@ Kernels cannot allocate memory or stop the pipeline. They share one status block
 
 | Field | Meaning |
 |---|---|
-| `state` | `OK`, `SOURCE_ERROR`, `NEED_MEMORY`, `NEED_ROUNDS`, `INTERNAL_ERROR` |
+| `state` | `OK`, `SOURCE_ERROR`, `NEED_MEMORY`, `NEED_ROUNDS`, `INTERNAL_ERROR`, `NEED_FILES` |
 | `pass` | First pass that failed |
 | `need[]` | Required element count per buffer |
 | `count[]` | Actual element count per buffer |
@@ -90,8 +90,9 @@ holds. In v1 a retry restarts from the beginning.
 The host uses `ze_loader.dll` directly. Kernels are compiled at build time by `ocloc` and embedded, so
 startup avoids most of the driver's compile time (about 500 ms for a trivial OpenCL program in our test).
 
-The host uploads: source files, header trees, a file-name table, and an **import map** (a text file
-listing which DLL exports which symbol). It writes back the `.exe` bytes or the diagnostic text, both
+The host uploads: source files, a file-name table, and an **import map** (a text file listing which DLL exports
+which symbol). Headers are loaded on request: the GPU stops with `NEED_FILES` and a list of names, the host looks
+them up in the given directories, and the pipeline starts again. So the host still knows nothing about C. It writes back the `.exe` bytes or the diagnostic text, both
 produced on the GPU.
 
 ## 4. Data layouts
@@ -122,8 +123,9 @@ produced on the GPU.
 | `tok.len` | u16 | Longer tokens set a flag, and their length is recomputed from the source |
 | `tok.val` | u32 | Name ID for identifiers; index into the literal table otherwise |
 
-That is 12 bytes per token. The preprocessor adds `tok.hide` (u32, hide-set ID) and `tok.origin`
-(u32, invocation ID). Both are dropped after expansion, or `origin` is kept if diagnostics need it.
+The preprocessor has a table of its own, `LEX`, with the tokens of every file as the lexer found them. The `TOK` table
+starts after preprocessing and has one range per translation unit. Its `at` column gives the place in the source that a
+message about the token should name.
 
 ### 4.4 Names
 
@@ -262,36 +264,52 @@ on seven Windows SDK headers and a file of awkward cases. All token starts and k
 ### 5.8 Known gaps
 
 - Trigraphs are not supported.
-- `#include <...>` names are lexed as ordinary tokens. The preprocessor rebuilds them from source bytes, so names containing `//` or quotes fail.
+- `#include <...>` names are lexed as ordinary tokens. The preprocessor reads the name from the source bytes, but names containing `//` or quotes fail.
+- An unterminated `/*` is accepted.
 - Unterminated literals end at the newline and are reported as errors.
 
 ## 6. Preprocessor
 
-This is the least certain part. We found no published data-parallel C preprocessor. It is built last, but
-the token layout already allows for it.
+We found no published data-parallel C preprocessor. Ours splits the work into a short sequential walk over
+directives and a parallel expansion of the text. The kernels are `pp.cl`, `walk.cl`, and `expand.cl`, and share `pp.h`.
 
-**P1. Per-file structure (parallel).** Each file is lexed once. Directive lines are found, `#if` groups are
-matched by nesting depth, and each branch links to the next one.
+**P1. Directives (parallel over all files).** Each file is lexed once, however often it is included. Lines that start
+with `#` become `DIR` rows, and each is parsed on its own: its kind, macro name, parameters, and body. Errors are only
+noted, because the line may be skipped. A nearest-smaller-value search links each branch of an `#if` group to the next.
 
-**P2. Directive walk (sequential per TU, parallel across TUs).** One work-item per TU walks only the directive
-lines. It evaluates `#if`, follows `#include`, and uses the links to skip false groups. It outputs macro events
-(define or undefine, with position) and the list of token ranges that survive. It never touches ordinary text.
-Its state is saved between dispatches to respect the 100 ms rule.
+**P2. Walk (sequential per translation unit, parallel across them).** One work-item goes through the directives in
+order and never looks at ordinary text. It evaluates `#if`, follows `#include`, and jumps over false groups. It
+produces ranges of surviving tokens and a list of definition events. Each event has a time, the number of tokens
+before it, and a link to the previous event for the same name. A hash table finds the latest one, so "what does this
+name mean here" is one probe and usually one step. The walk saves its state and continues in the next pass.
 
-**P3. Assemble (parallel).** A scan and gather join the surviving ranges into one token stream per TU.
+**P3. Text (parallel).** A scan joins the ranges into one token stream per unit, `ASM`.
 
-**P4. Expand (parallel rounds).** Sorting events by `(name, position)` turns each definition into a live range.
-An identifier finds its definition with one binary search. Each round then:
+**P4. Expansion (parallel over uses).** Every macro name in the text is a use, and gets one work-item. It runs the same
+sequential algorithm as Clang: a stack of token sources, macros disabled while they are on it, and arguments expanded
+on their own first. It reads on past its own name to collect arguments, and records where it stopped. Uses that turn
+out to lie inside another use are then dropped with a scan. Results are linked lists in a shared pool, copied into
+`TOK` by a final pass. A long expansion saves its state and continues in a later pass.
 
-1. finds invocations that are allowed by their hide sets;
-2. saves the raw arguments used with `#` or `##`;
-3. expands innermost invocations first;
-4. rebuilds the stream with a scan, and repeats until nothing changes.
+Draft 1 planned rounds of hide sets over the whole stream. The approach above gives exactly Clang's results in cases
+the C standard leaves open, and needs no rounds for ordinary nesting.
 
-A synthetic walk with one dependent name lookup per line ran at 0.9 us per directive **[tested]**, so a TU with
-10,000 directives needs about 10 ms.
+**Details that follow Clang [tested]:**
 
-Risks: P2 exceeds 100 ms past roughly 100,000 directives in one TU, and unusual macros need many rounds. The test oracle is `clang -E`.
+- `__LINE__` inside an argument gives its own line; in a macro body it gives the line of the closing parenthesis.
+- A macro name and its `(` may not be separated by a directive.
+- Directives between the arguments of a call take effect immediately.
+- `, ## __VA_ARGS__` drops the comma if the variable arguments were left out.
+- `$` is allowed in names. Microsoft's headers need it.
+
+**Limits:**
+
+- `#pragma pack` is reported as an error when compiling, since struct layout ignores it. Other pragmas are ignored.
+- `__COUNTER__` and the `__has_...` family are not defined. Neither is in C99.
+- One macro argument may have 200,000 tokens. A macro has at most 127 parameters.
+- Uses nested in arguments are first expanded separately and then again as part of the outer one. That is wasted work
+  for deep nesting: 300 levels are refused as too long. Matching parentheses before P4 would avoid it.
+- The walk takes nearly all the time on header-heavy input, and starts again each time headers are missing.
 
 ## 7. Parser
 
@@ -396,14 +414,17 @@ The GPU writes the whole PE file: headers, `.text`, `.rdata`, `.data`, `.pdata`,
 initialisers holding addresses rely on a fixed image base, so v1 programs do not use address space randomisation.
 
 V1 programs import from `msvcrt.dll`, which exports `printf`, `malloc`, `exit`, and `__getmainargs`
-**[tested]**. Stateless C99 functions it lacks, such as `round` and `strtoll`, come from `ucrtbase.dll`. The newer `ucrtbase.dll` does not export `printf`, because the SDK headers define it inline. We can move
-to it once the preprocessor handles those headers. Until then, v1 ships a few small headers of its own.
+**[tested]**. Stateless C99 functions it lacks, such as `round` and `strtoll`, come from `ucrtbase.dll`. The newer `ucrtbase.dll` does not export `printf`, because the SDK headers define it inline. So `include/` holds arccc's
+own C99 library headers, which are embedded in the compiler and searched last (`-nostdinc` leaves them out). Microsoft's headers preprocess
+correctly, but declare things with language extensions that the parser does not accept.
 
 ## 11. Testing
 
 - **Golden output:** compile and run each test with arccc and with the installed Clang, then compare exit code and output.
 - **Stage checks:** a debug build dumps each table. Slow, simple reference models check them, starting with the lexer and expression models already written.
 - **Generated programs:** random valid programs within the subset, compared with Clang.
+- **Preprocessor:** `tools/ppfuzz.py` compares random macros and conditions with `clang -E`, and `tools/headers.py` does so
+  for the installed Windows headers. `tools/models/pp.c` runs the whole preprocessor on the CPU, in both row orders.
 - **Replay:** `ARCCC_DUMP=pass=file` saves every table just before a pass, and `tools/models/replay.c` runs that pass on the
   CPU, where a wrong index traps and an order dependence shows. This separates our bugs from the GPU compiler's.
 - **Lost device:** run once with `--time`, which names the pass that did not finish. Never bisect by rerunning: a script
@@ -433,7 +454,7 @@ including writing a PE file from the GPU.
 
 | Risk | Response |
 |---|---|
-| Preprocessor directive walk too slow | Prototype P2 alone during M2, using real headers |
+| Preprocessor directive walk too slow | `windows.h` takes 0.34 s per walk. Load headers with fewer restarts, and shorten memory waits, in M8 |
 | Hundreds of small passes dominate small inputs | Merge passes; share sizing kernels; batch files |
 | Windows resets the GPU during a long submission | A 5.7 s submission of 47 ms passes survived **[tested]**. Keep each pass short |
 | Sorting slows down at large sizes | 64 M items sort at about a fifth of the 1 M rate. Investigate by M8, or sooner if name interning suffers |
@@ -452,6 +473,9 @@ including writing a PE file from the GPU.
 | M4 code is right | Random programs with arrays, pointers, initialisers, `printf` | 600 of 600 print the same output |
 | M5 code is right | Random programs with structs, bit-fields, enums, and structs passed and returned by value | 600 of 600 print the same output, including `sizeof` |
 | M6 code is right | Random programs with floating point, `switch`, `goto`, and function pointers | 2,000 of 2,000 print the same output. A later run of 3,000 found one error, in bit-field promotion, now fixed; the generator had hidden it by casting nearly every operand |
+| M7 matches Clang | 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens are the same |
+| M7 matches Clang on odd input | Random macros, conditions, and redefinitions | All programs that Clang accepts match |
+| Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |

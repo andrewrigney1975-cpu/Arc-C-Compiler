@@ -1,0 +1,428 @@
+// The directive walk: one work-item per translation unit goes through its
+// directives in order, and never looks at ordinary text.
+#include "pp.h"
+
+// Walks this many directives, and expands this many tokens, before a pass ends.
+#define WALK_STEPS 8192
+#define LINE_STEPS 65536
+#define INCLUDE_DEPTH 100 // two words per level
+
+static void report(constant Ctx *c, uint u, uint t, uint code, uint pos, uint len) {
+    if (code == E_POOL || c->tu_err[u] != ULONG_MAX) return;
+    c->tu_err[u] = code;
+    c->err_pos[u] = c->lpos[t];
+    c->err_txt[u] = pos;
+    c->err_len[u] = len;
+    atomic_inc(ATOMIC(c->link[L_ERRORS]));
+}
+
+// ---- Conditions ----------------------------------------------------------------
+typedef struct { ulong v; bool is_unsigned, bad; } Value; // bad: a division by zero that may go unused
+
+static bool number_value(constant Ctx *c, uint t, Value *out) {
+    uint i = c->lpos[t], end = i + c->llen[t], base = 10;
+    if (c->src[i] == '0') {
+        base = 8;
+        if (i + 1 < end && (c->src[i + 1] | 32) == 'x') { base = 16; i += 2; }
+    }
+    ulong v = 0;
+    uint digits = 0;
+    for (; i < end; i++, digits++) {
+        uint x = c->src[i] - '0';
+        if (x > 9) { x = (c->src[i] | 32) - 'a' + 10; if (x < 10 || x > 15) break; }
+        if (x >= base) break;
+        v = v * base + x;
+    }
+    if (!digits) return false;
+    uint u = 0, l = 0;
+    for (; i < end; i++) {
+        uchar x = c->src[i] | 32;
+        if (x == 'u') u++; else if (x == 'l') l++; else return false;
+    }
+    out->v = v;
+    out->is_unsigned = u || v >> 63;
+    out->bad = false;
+    return u < 2 && l < 3;
+}
+
+static bool char_value(constant Ctx *c, uint t, Value *out) {
+    uint i = c->lpos[t], end = i + c->llen[t] - 1;
+    bool wide = c->src[i] == 'L';
+    i += wide + 1;
+    uint v = 0, n = 0;
+    while (i < end) {
+        uint x = c->src[i++];
+        if (x == '\\' && i < end) {
+            x = c->src[i++];
+            if (x >= '0' && x <= '7') {
+                x -= '0';
+                for (uint k = 0; k < 2 && i < end && c->src[i] >= '0' && c->src[i] <= '7'; k++) x = x * 8 + c->src[i++] - '0';
+            } else if (x == 'x') {
+                x = 0;
+                for (; i < end; i++) {
+                    uint h = c->src[i] - '0';
+                    if (h > 9) { h = (c->src[i] | 32) - 'a' + 10; if (h < 10 || h > 15) break; }
+                    x = x * 16 + h;
+                }
+            } else x = x == 'n' ? '\n' : x == 't' ? '\t' : x == 'r' ? '\r' : x == 'a' ? 7 : x == 'b' ? 8 : x == 'f' ? 12 : x == 'v' ? 11 : x;
+        }
+        v = wide ? x & 0xffff : v << 8 | (x & 255);
+        n++;
+    }
+    out->v = wide ? v : n == 1 ? (ulong)(long)(char)v : (ulong)(long)(int)v;
+    out->is_unsigned = wide;
+    out->bad = false;
+    return n > 0;
+}
+
+#define NEST 48
+// Unary operators and brackets on the operator stack
+enum { U_NEG = 1, U_PLUS, U_NOT, U_LNOT, U_PAREN, U_THEN, U_ELSE };
+
+inline uint binary_level(uint k) {
+    switch (k) {
+        case '*': case '/': case '%': return 12;
+        case '+': case '-': return 11;
+        case T_SHL: case T_SHR: return 10;
+        case '<': case '>': case T_LE: case T_GE: return 9;
+        case T_EQ: case T_NE: return 8;
+        case '&': return 7;
+        case '^': return 6;
+        case '|': return 5;
+        case T_ANDAND: return 4;
+        case T_OROR: return 3;
+        case U_THEN: case U_ELSE: return 2;
+        case U_PAREN: return 0;
+    }
+    return 13; // unary
+}
+
+// Applies the operator on top of the stack. All operands are evaluated; an
+// unused division by zero is forgotten.
+static void reduce(Value *v, uint *nv, uint k) {
+    Value b = v[*nv - 1];
+    if (k <= U_LNOT) {
+        b.v = k == U_NEG ? -b.v : k == U_NOT ? ~b.v : k == U_LNOT ? !b.v : b.v;
+        if (k == U_LNOT) b.is_unsigned = false;
+        v[*nv - 1] = b;
+        return;
+    }
+    --*nv;
+    Value a = v[*nv - 1], r;
+    if (k == U_ELSE) {
+        --*nv;
+        Value q = v[*nv - 1];
+        r = q.v ? a : b;
+        r.bad |= q.bad;
+        r.is_unsigned = a.is_unsigned || b.is_unsigned;
+        v[*nv - 1] = r;
+        return;
+    }
+    bool u = a.is_unsigned || b.is_unsigned, compare = true;
+    long x = (long)a.v, y = (long)b.v;
+    r.bad = a.bad || b.bad;
+    r.is_unsigned = false;
+    switch (k) {
+        case T_ANDAND: r.v = a.v && b.v; r.bad = a.bad || (a.v && b.bad); break;
+        case T_OROR: r.v = a.v || b.v; r.bad = a.bad || (!a.v && b.bad); break;
+        case T_EQ: r.v = a.v == b.v; break;
+        case T_NE: r.v = a.v != b.v; break;
+        case '<': r.v = u ? a.v < b.v : x < y; break;
+        case '>': r.v = u ? a.v > b.v : x > y; break;
+        case T_LE: r.v = u ? a.v <= b.v : x <= y; break;
+        case T_GE: r.v = u ? a.v >= b.v : x >= y; break;
+        default: compare = false; r.v = 0;
+    }
+    if (!compare) {
+        r.is_unsigned = k == T_SHL || k == T_SHR ? a.is_unsigned : u;
+        switch (k) {
+            case '*': r.v = a.v * b.v; break;
+            case '+': r.v = a.v + b.v; break;
+            case '-': r.v = a.v - b.v; break;
+            case '&': r.v = a.v & b.v; break;
+            case '^': r.v = a.v ^ b.v; break;
+            case '|': r.v = a.v | b.v; break;
+            case T_SHL: r.v = b.v > 63 ? 0 : a.v << b.v; break;
+            case T_SHR: r.v = b.v > 63 ? (a.is_unsigned || x >= 0 ? 0 : ~(ulong)0) : a.is_unsigned ? a.v >> b.v : (ulong)(x >> b.v); break;
+            case '/': case '%': {
+                if (!b.v) { r.bad = true; break; }
+                // One unsigned division serves every case, as it is long code on this GPU.
+                bool na = !u && x < 0, nb = !u && y < 0;
+                ulong n = na ? -a.v : a.v, d = nb ? -b.v : b.v, q = n / d;
+                r.v = k == '/' ? (na != nb ? -q : q) : (na ? -(n - q * d) : n - q * d);
+                break;
+            }
+        }
+    }
+    v[*nv - 1] = r;
+}
+
+// Evaluates an expanded condition. Returns 0 or an error, with its token in *etok.
+static uint evaluate(constant Ctx *c, uint unit, uint x, bool *result, uint *etok) {
+    Value v[NEST];
+    uint op[NEST], nv = 0, no = 0;
+    bool operand = true; // one is expected next
+    while (x) {
+        uint t = c->pool[x] & REF, k = c->lkind[t];
+        *etok = t;
+        x = c->pool[x + 1];
+        if (nv >= NEST - 1 || no >= NEST - 1) return E_CONDITION;
+        if (operand) {
+            Value a = {0, false, false};
+            if (c->lkind[t] == T_NUM) { if (!number_value(c, t, &a)) return E_CONDITION; }
+            else if (k == T_CHR) { if (!char_value(c, t, &a)) return E_CONDITION; }
+            else if (c->lval[t] != NONE || k == T_ID) {
+                uint d = c->lval[t] == NONE ? NONE : macro_of(c, unit, c->lval[t], ANY_TIME);
+                if (d != NONE && c->dir_flags[d] >> 4 == MAGIC_DEFINED) {
+                    bool paren = x && c->lkind[c->pool[x] & REF] == '(';
+                    if (paren) x = c->pool[x + 1];
+                    uint name = x ? c->pool[x] & REF : 0;
+                    if (!x || (c->lval[name] == NONE && c->lkind[name] != T_ID)) return E_CONDITION;
+                    a.v = c->lval[name] != NONE && macro_of(c, unit, c->lval[name], ANY_TIME) != NONE;
+                    x = c->pool[x + 1];
+                    if (paren) {
+                        if (!x || c->lkind[c->pool[x] & REF] != ')') return E_CONDITION;
+                        x = c->pool[x + 1];
+                    }
+                }
+            } else {
+                uint u = k == '-' ? U_NEG : k == '+' ? U_PLUS : k == '~' ? U_NOT : k == '!' ? U_LNOT : k == '(' ? U_PAREN : 0;
+                if (!u) return E_CONDITION;
+                op[no++] = u;
+                continue;
+            }
+            v[nv++] = a;
+            operand = false;
+            continue;
+        }
+        uint level = k == '?' ? 2 : k == ':' || k == ')' ? 1 : binary_level(k);
+        if (level == 13) return E_CONDITION;
+        // `?` groups to the right, so it leaves an earlier `? :` alone.
+        while (no && op[no - 1] != U_THEN && (k == '?' ? binary_level(op[no - 1]) > 2 : binary_level(op[no - 1]) >= max(level, 1u))) reduce(v, &nv, op[--no]);
+        if (k == ')') {
+            if (!no || op[no - 1] != U_PAREN) return E_CONDITION;
+            no--;
+            continue;
+        }
+        if (k == ':') {
+            if (!no || op[no - 1] != U_THEN) return E_CONDITION;
+            op[no - 1] = U_ELSE;
+        } else op[no++] = k == '?' ? U_THEN : k;
+        operand = true;
+    }
+    if (operand) return E_CONDITION;
+    while (no) {
+        if (op[no - 1] == U_PAREN || op[no - 1] == U_THEN) return E_CONDITION;
+        reduce(v, &nv, op[--no]);
+    }
+    if (v[0].bad) return E_ZERO;
+    *result = v[0].v != 0;
+    return 0;
+}
+
+// ---- The walk --------------------------------------------------------------------
+
+// Records that `key` means directive `dir`, or nothing if NONE, from here on.
+static void add_event(constant Ctx *c, uint u, uint key, uint dir) {
+    uint e = reserve(c, S_EVT, 1);
+    if (!fits_table(c, S_EVT, e, 1)) return;
+    ulong want = (ulong)u << 32 | key;
+    uint mask = COUNT(c->st, S_MAC) - 1, s = mac_hash(u, key) & mask;
+    for (uint n = 0; n <= mask; n++, s = (s + 1) & mask) {
+        ulong k = c->mac_key[s];
+        if (k == MAC_EMPTY) k = atom_cmpxchg((volatile global ulong *)&c->mac_key[s], MAC_EMPTY, want);
+        if (k == MAC_EMPTY) c->mac_last[s] = NONE;
+        if (k == MAC_EMPTY || k == want) break;
+    }
+    c->ev_dir[e] = dir;
+    c->ev_at[e] = c->w_time[u];
+    c->ev_prev[e] = c->mac_last[s];
+    c->mac_last[s] = e;
+}
+
+static void add_range(constant Ctx *c, uint u, uint from, uint to) {
+    if (from >= to) return;
+    uint r = reserve(c, S_RNG, 1);
+    if (!fits_table(c, S_RNG, r, 1)) return;
+    c->rg_tu[r] = u;
+    c->rg_seq[r] = c->tu_rgs[u]++;
+    c->rg_tok[r] = from;
+    c->rg_len[r] = to - from;
+    c->w_time[u] += to - from;
+}
+
+inline uint first_dir(constant Ctx *c, uint file) { return file ? c->file_dir[file - 1] + 1 : 0; }
+inline uint first_token(constant Ctx *c, uint file) { return file ? c->dir_tok[c->file_dir[file - 1]] + 1 : 0; }
+
+// arg: round | rounds << 16
+PASS(walk, S_TU) {
+    enum { FRESH, ACTIVE, ARRIVING, FINISHED }; // ARRIVING: at a branch whose earlier branches were not taken
+    uint state = c->w_state[i];
+    if (state == FINISHED) return;
+    global uint *stack = &c->wstk[i * 256];
+    uint sp = c->w_sp[i], open = c->w_open[i], d = c->w_dir[i];
+    if (state == FRESH) { // built-in macros, then the command line, then the unit's own file
+        c->w_time[i] = sp = open = d = 0;
+        stack[0] = first_dir(c, c->tu_file[i]) - 1; // its text follows that end-of-file
+        stack[1] = 0;
+        stack[2] = c->file_dir[0]; // the second built-in file comes next
+        stack[3] = 0;
+        sp = 2;
+        state = ACTIVE;
+    }
+    uint lines = 0; // tokens expanded
+    for (uint step = 0; step < WALK_STEPS && lines < LINE_STEPS && state != FINISHED; step++) {
+        uint tok = c->dir_tok[d], end = c->dir_end[d], kind = c->dir_kind[d], from = end, next = d + 1, eval = 0;
+        bool arriving = state == ARRIVING;
+        state = ACTIVE;
+        if (c->dir_err[d] && (arriving || kind != PD_ELIF)) {
+            uint t = c->dir_etok[d];
+            report(c, i, t, c->dir_err[d], c->lpos[t], c->llen[t]);
+            state = FINISHED;
+            break;
+        }
+        switch (kind) {
+            case PD_EOF:
+                if (sp == 0) {
+                    add_range(c, i, tok, tok + 1); // later passes stop at this token
+                    state = FINISHED;
+                } else {
+                    sp--;
+                    d = stack[2 * sp];
+                    open = stack[2 * sp + 1];
+                    from = c->dir_end[d];
+                    next = d + 1;
+                }
+                break;
+            case PD_DEFINE: add_event(c, i, c->lval[c->dir_name[d]], d); break;
+            case PD_UNDEF: add_event(c, i, c->lval[c->dir_name[d]], NONE); break;
+            case PD_ONCE: add_event(c, i, KEY_ONCE | file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), d); break;
+            case PD_PACK: if (c->tu_pack[i] == NONE) c->tu_pack[i] = tok + 2; break;
+            case PD_IF: case PD_IFDEF: case PD_IFNDEF: case PD_ELIF: case PD_ELSE: case PD_ENDIF: {
+                bool opens = kind == PD_IF || kind == PD_IFDEF || kind == PD_IFNDEF;
+                if (opens) open++;
+                else if (open == 0) {
+                    report(c, i, tok, E_NO_IF, c->lpos[tok + 1], c->llen[tok + 1]);
+                    state = FINISHED;
+                    break;
+                }
+                if (kind == PD_ENDIF) { open--; break; }
+                if (c->dir_next[d] == NONE) {
+                    report(c, i, tok, E_ENDIF, c->lpos[tok + 1], c->llen[tok + 1]);
+                    state = FINISHED;
+                    break;
+                }
+                if (kind == PD_ELSE && arriving) break;
+                if (!opens && !arriving) { // the branch before this one was taken
+                    next = c->dir_next[d];
+                    from = c->dir_tok[next];
+                    if (c->dir_kind[next] == PD_ENDIF) break; // which closes the group normally
+                    break; // and any other branch is skipped the same way
+                }
+                bool yes = false;
+                if (kind == PD_IF || kind == PD_ELIF) { eval = 1; break; }
+                yes = (macro_of(c, i, c->lval[c->dir_name[d]], ANY_TIME) != NONE) == (kind == PD_IFDEF);
+                if (!yes) { next = c->dir_next[d]; from = c->dir_tok[next]; state = ARRIVING; }
+                break;
+            }
+            case PD_INCLUDE: eval = 1; break;
+            case PD_LINE: {
+                Value v;
+                uint t = c->dir_body[d];
+                if (t < end && c->lkind[t] == T_NUM && number_value(c, t, &v)) {
+                    c->dir_par[d] = (uint)v.v;
+                    c->dir_name[d] = t + 1 < end && c->lkind[t + 1] == T_STR ? t + 1 : NONE;
+                    add_event(c, i, KEY_LINE, d);
+                } else { report(c, i, tok, E_DIRECTIVE, c->lpos[tok + 1], c->llen[tok + 1]); state = FINISHED; }
+                break;
+            }
+            case PD_ERROR: {
+                uint a = c->dir_body[d], pos = a < end ? c->lpos[a] : 0;
+                report(c, i, tok, E_ERROR, pos, a < end ? c->lpos[end - 1] + c->llen[end - 1] - pos : 0);
+                state = FINISHED;
+                break;
+            }
+        }
+        if (eval) { // conditions and included names share one expander, as it is long code
+            uint body = c->dir_body[d], first = body < end ? c->lkind[body] : 0, pos = 0, len = 0, style = 0, err = 0, etok = tok + 1;
+            bool yes = false;
+            if (kind == PD_INCLUDE && first == T_STR) { style = '"'; pos = c->lpos[body] + 1; len = c->llen[body] - 2; }
+            else if (kind == PD_INCLUDE && first == '<') {
+                style = '<';
+                pos = c->lpos[body] + 1;
+                while (len < 1024 && c->src[pos + len] != '>' && c->src[pos + len] != '\n') len++;
+                if (c->src[pos + len] != '>') { err = E_INCLUDE_NAME; etok = body; }
+            } else {
+                Ex e = {0};
+                e.unit = i;
+                e.time = ANY_TIME;
+                e.base = e.first = body;
+                e.end = end;
+                while (!e.done && !e.err && lines + e.work < 2 * LINE_STEPS) { expand_step(c, &e); lines++; }
+                lines += e.work;
+                if (e.err) { err = e.err; etok = e.etok ? e.etok : etok; }
+                else if (!e.done) err = E_MACRO_SIZE;
+                else if (kind != PD_INCLUDE) err = evaluate(c, i, e.out.head, &yes, &etok);
+                else {
+                    uint t = e.out.head ? c->pool[e.out.head] & REF : 0;
+                    err = E_INCLUDE_NAME;
+                    if (t && c->lkind[t] == T_STR) { err = 0; style = '"'; pos = c->lpos[t] + 1; len = c->llen[t] - 2; }
+                    else if (t && c->lkind[t] == '<') { // the name is what the tokens spell
+                        uint size = 0;
+                        for (uint x = e.out.head; x; x = c->pool[x + 1]) size += 1 + c->llen[c->pool[x] & REF];
+                        Made m = make_text(c, &e, size);
+                        for (uint x = c->pool[e.out.head + 1]; x && err; x = c->pool[x + 1]) {
+                            uint y = c->pool[x] & REF;
+                            if (c->lkind[y] == '>') { err = 0; break; }
+                            if (m.n && c->pool[x] & F_SPACE) make_char(c, &m, ' ');
+                            for (uint k = 0; k < c->llen[y]; k++) make_char(c, &m, c->src[c->lpos[y] + k]);
+                        }
+                        style = '<';
+                        pos = m.at;
+                        len = m.n;
+                    }
+                }
+            }
+            if (err) {
+                report(c, i, tok, err, c->lpos[etok], c->llen[etok]);
+                state = FINISHED;
+                break;
+            }
+            if (kind != PD_INCLUDE) {
+                if (!yes) { next = c->dir_next[d]; from = c->dir_tok[next]; state = ARRIVING; }
+            } else {
+                uint f = file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), to = NONE, k = c->inc_first[f], last = k + c->inc_count[f];
+                for (; k < last; k++) {
+                    if (c->inc_kind[k] != style || c->inc_len[k] != len) continue;
+                    uint n = 0;
+                    while (n < len && c->names[c->inc_name[k] + n] == c->src[pos + n]) n++;
+                    if (n == len) break;
+                }
+                if (k == last) { // go on without it, to find out what else is missing
+                    uint r = reserve(c, S_REQ, 1);
+                    if (fits_table(c, S_REQ, r, 1)) { c->req_from[r] = f; c->req_kind[r] = style; c->req_pos[r] = pos; c->req_len[r] = len; }
+                } else if ((to = c->inc_to[k]) == NONE || sp >= INCLUDE_DEPTH) {
+                    report(c, i, tok, to == NONE ? E_INCLUDE : E_INCLUDE_DEPTH, pos, len);
+                    state = FINISHED;
+                    break;
+                } else if (macro_of(c, i, KEY_ONCE | to, ANY_TIME) == NONE) {
+                    stack[2 * sp] = d;
+                    stack[2 * sp + 1] = open;
+                    sp++;
+                    open = 0;
+                    next = first_dir(c, to);
+                    from = first_token(c, to);
+                }
+            }
+        }
+        if (state == FINISHED) break;
+        add_range(c, i, from, c->dir_tok[next]);
+        d = next;
+    }
+    c->w_state[i] = state;
+    c->w_sp[i] = sp;
+    c->w_open[i] = open;
+    c->w_dir[i] = d;
+    uint rounds = arg >> 16;
+    if (state != FINISHED && (arg & 0xffff) + 1 == rounds) atomic_max(ATOMIC(COUNT(c->st, S_ROUND)), 2 * rounds);
+}

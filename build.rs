@@ -88,6 +88,7 @@ fn import_tables(text: &str) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-changed=lexgen.rs");
+    println!("cargo:rerun-if-changed=include");
     println!("cargo:rerun-if-env-changed=ARCCC_OCLOC");
     println!("cargo:rerun-if-env-changed=ONEAPI_ROOT");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -111,6 +112,10 @@ fn main() {
         .filter(|p| p.extension().is_some_and(|e| e == "cl"))
         .collect();
     files.sort();
+    let mut headers: Vec<_> = fs::read_dir("include").unwrap().map(|e| fs::canonicalize(e.unwrap().path()).unwrap()).collect();
+    headers.sort();
+    let rows: String = headers.iter().map(|p| format!("({:?}, include_bytes!({:?})),\n", p.file_name().unwrap().to_str().unwrap(), p)).collect();
+    fs::write(out.join("headers.rs"), format!("/// The C library headers in `include`.\npub static HEADERS: &[(&str, &[u8])] = &[\n{rows}];\n")).unwrap();
     let mut table = String::from("pub static MODULES: &[(&str, &[u8], &[u8])] = &[\n");
     for f in files {
         let name = f.file_stem().unwrap().to_str().unwrap().to_owned();

@@ -4,6 +4,7 @@
 #include "errors.h"
 
 #define STATE_SOURCE_ERROR 1
+#define STATE_NEED_FILES 5
 #define CHUNK 256
 #define NONE 0xffffffff
 
@@ -30,6 +31,7 @@
 #define T_LE ('<' | 0x80)
 #define T_GE ('>' | 0x80)
 #define T_REST 0xff // byte marks only: continues the current token
+#define T_LINE 0xfe // byte marks only: a newline that ends a line
 
 // Keywords use letters, which are never operator codes. The order matches the
 // list in lex.cl.
@@ -57,6 +59,7 @@ enum {
 #define L_DATA 10
 #define L_BSS 11
 #define L_END 12
+#define L_LEX 13    // tokens that came from files
 
 // ---- Pass definitions --------------------------------------------------------
 // PASS(name, slot) { body } runs the body for each row `i` of `slot`.
@@ -91,11 +94,12 @@ inline uint file_of(global const uint *file_off, uint files, uint pos) {
     return lo;
 }
 
-// Reports an error at token t. Each file keeps only its earliest error.
+// Translation unit of token t.
+inline uint unit_of(constant Ctx *c, uint t) { return file_of(c->tu_tok, COUNT(c->st, S_TU), t); }
+
+// Reports an error at token t. Each unit keeps only its earliest error.
 static void fail(constant Ctx *c, uint t, uint code) {
-    uint at = c->pos[t], f = file_of(c->file_off, COUNT(c->st, S_FILE), at);
-    if (c->kind[t] == T_EOF) at--; // the newline added after the last line
-    atom_min((volatile global ulong *)&c->file_err[f], (ulong)at << 32 | code);
+    atom_min((volatile global ulong *)&c->tu_err[unit_of(c, t)], (ulong)t << 32 | code);
     atomic_inc(ATOMIC(c->link[L_ERRORS]));
 }
 

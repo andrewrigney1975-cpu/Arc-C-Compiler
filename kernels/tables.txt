@@ -1,12 +1,16 @@
 # Every pipeline table: slot (what one row describes), element type, names.
 # build.rs turns this into `struct Ctx` for kernels and TABLES for the host.
-slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2
+slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2 TU LEX DIR TREE3 EVT MAC RNG ASM SEG POOL INC REQ WSTK ROUND XROUND
 
 LINK   uint   link
-FILE   uint   raw_off name_off name_len file_off line line_start raw_pos
-FILE   ulong  file_err
-RAW    uchar  raw src mark
-RCHUNK uint   raw_first
+FILE   uint   raw_off name_off name_len file_off file_dir inc_first inc_count
+# One row per translation unit: its main file, first error, tokens, and the state of its walk
+TU     uint   tu_file tu_tok tu_asm tu_rg tu_rgs err_pos err_txt err_len
+TU     ulong  tu_err
+TU     uint   w_dir w_sp w_open w_time w_state tu_pack
+RAW    uchar  raw
+SRC    uchar  src mark
+RCHUNK uint   raw_first raw_nl
 CHUNK  ulong  func
 CHUNK  uint   starts
 CHUNK  uchar  entry skip
@@ -15,8 +19,30 @@ DIAG   uchar  names diag
 NAME   uint   name_tok name_lo name_hi tag_lo tag_hi ext_def ext_tent
 NAME   uchar  name_kind
 
-# Tokens: lexical
-TOK    uchar  kind
+# Preprocessor. LEX holds the tokens of every file, then those made by # and ##.
+LEX    uchar  lkind lflag
+LEX    ushort llen lpar
+LEX    uint   lpos lval l0 l1 l2
+DIR    uint   d0 dir_tok dir_end dir_key dir_next dir_name dir_body dir_err dir_etok dir_par
+DIR    uchar  dir_kind dir_flags
+TREE3  uint   tree3
+# Macro definitions as events in each unit's walk, found through a hash table
+EVT    uint   ev_dir ev_at ev_prev
+MAC    ulong  mac_key
+MAC    uint   mac_last
+# Ranges of tokens that survive the directives, then the tokens themselves
+RNG    uint   rg_tu rg_seq rg_tok rg_len so_tok so_len so_at
+ASM    uint   as_tok a0 a1 a2 a3
+SEG    uint   seg_asm seg_head seg_count seg_stop seg_err seg_etok
+POOL   uint   pool
+# Headers: those the host has looked up, and those it is asked for
+INC    uint   inc_kind inc_name inc_len inc_to
+REQ    uint   req_from req_kind req_pos req_len
+WSTK   uint   wstk
+
+# Tokens after preprocessing. `at` is where a message about the token points.
+TOK    uchar  kind tflag
+TOK    uint   at
 TOK    ushort len
 TOK    uint   pos val
 # Scratch

@@ -3,6 +3,7 @@
 // functions are composed per region, then real states are pushed back down.
 #include "program.h"
 #include "lex_tables.h"
+#include "operators.h"
 
 enum { N, SLASH, LINE, BLOCK, BSTAR, STR, STRE, CHR, CHRE, ID, NUM, NUME, DOT, DOT2, STATES };
 #define IDENTITY 0xfedcba9876543210UL
@@ -27,6 +28,14 @@ GROUP_KERNEL splice_count(global const uint *st, global const uchar *raw, global
     if (c >= COUNT(st, S_RCHUNK)) return;
     for (uint i = c * CHUNK, end = min(i + CHUNK, n); i < end; i++) kept += !spliced_out(raw, n, i);
     first[c] = kept;
+}
+
+// Counts lines, so that any position can be turned into a line number.
+GROUP_KERNEL raw_lines(global const uint *st, global const uchar *raw, global uint *lines) {
+    uint c = item(), n = COUNT(st, S_RAW), count = 0;
+    if (c >= COUNT(st, S_RCHUNK)) return;
+    for (uint i = c * CHUNK, end = min(i + CHUNK, n); i < end; i++) count += raw[i] == '\n';
+    lines[c] = count;
 }
 
 GROUP_KERNEL splice_copy(global const uint *st, global const uchar *raw, global const uint *first, global uchar *src) {
@@ -96,42 +105,7 @@ GROUP_KERNEL fn_down(global const uint *st, global const ulong *func, global con
 
 // ---- Classifying bytes ------------------------------------------------------
 
-inline uchar at(global const uchar *src, uint n, uint i) { return i < n ? src[i] : 0; }
-inline bool digit(uchar c) { return c >= '0' && c <= '9'; }
-inline bool word(uchar c) { return digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128; }
 inline bool number(uint s) { return s == NUM || s == NUME; }
-
-// Longest operator starting at i, as kind | length << 8. Kind is 0 if none.
-inline uint operator_at(global const uchar *src, uint n, uint i) {
-    uchar a = src[i], b = at(src, n, i + 1), c = at(src, n, i + 2), d = at(src, n, i + 3);
-    if (a == '%' && b == ':' && c == '%' && d == ':') return T_HASHHASH | 4 << 8;
-    if (a == '.' && b == '.' && c == '.') return T_ELLIPSIS | 3 << 8;
-    if (a == '<' && b == '<') return c == '=' ? T_SHL_EQ | 3 << 8 : T_SHL | 2 << 8;
-    if (a == '>' && b == '>') return c == '=' ? T_SHR_EQ | 3 << 8 : T_SHR | 2 << 8;
-    if (b == '=') switch (a) {
-        case '*': case '/': case '%': case '+': case '-': case '&':
-        case '^': case '|': case '<': case '>': case '=': case '!': return a | 0x80 | 2 << 8;
-    }
-    if (a == b) switch (a) {
-        case '+': return T_INC | 2 << 8;
-        case '-': return T_DEC | 2 << 8;
-        case '&': return T_ANDAND | 2 << 8;
-        case '|': return T_OROR | 2 << 8;
-        case '#': return T_HASHHASH | 2 << 8;
-    }
-    if (a == '-' && b == '>') return T_ARROW | 2 << 8;
-    if (a == '<' && b == ':') return '[' | 2 << 8;
-    if (a == ':' && b == '>') return ']' | 2 << 8;
-    if (a == '<' && b == '%') return '{' | 2 << 8;
-    if (a == '%' && b == '>') return '}' | 2 << 8;
-    if (a == '%' && b == ':') return '#' | 2 << 8;
-    switch (a) {
-        case '[': case ']': case '(': case ')': case '{': case '}': case '.': case '&': case '*':
-        case '+': case '-': case '~': case '!': case '/': case '%': case '<': case '>': case '^':
-        case '|': case '?': case ':': case ';': case '=': case ',': case '#': return a | 1 << 8;
-    }
-    return 0;
-}
 
 // Describes byte i given the states before and after it: a mark for everything
 // except operators, which return 0 with *op set to operator_at().
@@ -139,8 +113,9 @@ inline uint classify(global const uchar *src, uint n, uint i, uint before, uint 
     uchar c = src[i], next = at(src, n, i + 1);
     *op = 0;
     if (c == 0) return T_EOF;
+    if (c == '\n' && before != BLOCK && before != BSTAR) return T_LINE;
     switch (before) {
-        case STR: case STRE: case CHR: case CHRE: return c == '\n' && after == N ? 0 : T_REST;
+        case STR: case STRE: case CHR: case CHRE: return T_REST;
         case LINE: case BLOCK: case BSTAR: return 0;
     }
     if (after == LINE || after == BLOCK) return 0;
@@ -194,14 +169,14 @@ GROUP_KERNEL lex_mark(global const uint *st, global const uchar *src, global con
             skip = (op >> 8) - 1;
         }
         mark[i] = m;
-        count += m != 0 && m != T_REST;
+        count += m != 0 && m < T_LINE;
         s = after;
     }
     starts[c] = count;
 }
 
-// Exists so that its sizing pass checks the token table's capacity.
-GROUP_KERNEL lex_fit(global const uint *st) {}
+// Exists so that its sizing pass checks a table's capacity.
+GROUP_KERNEL fits(global const uint *st) {}
 
 GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global const uint *first,
                       global uchar *tok_kind, global uint *tok_pos, global ushort *tok_len) {
@@ -210,7 +185,7 @@ GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global co
     uint t = first[c];
     for (uint i = c * CHUNK, end = min(i + CHUNK, n); i < end; i++) {
         uint m = mark[i];
-        if (m == 0 || m == T_REST) continue;
+        if (m == 0 || m >= T_LINE) continue;
         uint len = 1;
         while (len < 65535 && i + len < n && mark[i + len] == T_REST) len++;
         tok_kind[t] = m;
@@ -233,7 +208,7 @@ constant char keyword_list[37][12] = {
 };
 
 kernel void name_size(global uint *st) {
-    uint want = max(COUNT(st, S_TOK), 32u) * 2 - 1;
+    uint want = max(st[ST_CAP + S_LEX], 32u) * 2 - 1; // pasting adds names later
     COUNT(st, S_NAME) = 1u << (32 - clz(want));
 }
 
@@ -243,9 +218,9 @@ GROUP_KERNEL name_clear(global const uint *st, global uint *name_tok) {
 }
 
 GROUP_KERNEL name_intern(global const uint *st, global const uchar *src, global const uchar *kind,
-                         global const uint *pos, global const ushort *len, global uint *name_tok, global uint *val) {
-    uint t = item(), mask = COUNT(st, S_NAME) - 1;
-    if (t >= COUNT(st, S_TOK)) return;
+                         global const uint *pos, global const ushort *len, global uint *name_tok, global uint *val, global const uint *link) {
+    uint t = item(), first = link[L_LEX], mask = COUNT(st, S_NAME) - 1;
+    if (t >= COUNT(st, S_LEX) || t < first) return;
     val[t] = NONE;
     if (kind[t] != T_ID) return;
     uint h = 2166136261u, n = len[t];
@@ -276,18 +251,5 @@ GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, globa
 GROUP_KERNEL name_keywords(global const uint *st, global const uint *val, global const uchar *name_kind,
                            global uchar *kind) {
     uint t = item();
-    if (t < COUNT(st, S_TOK) && val[t] != NONE) kind[t] = name_kind[val[t]];
-}
-
-// Probe for milestone 7: one work-item reading directive lines sequentially,
-// with one name lookup per line, as the preprocessor walk will.
-kernel void probe_walk(global const uint *st, global const uchar *kind, global const uint *pos, global const uint *val,
-                       global const uint *lines, uint count, global uint *table, global uint *result) {
-    uint sum = 0;
-    for (uint i = 0; i < count; i++) {
-        uint t = lines[i];
-        uint name = val[t + 2 + (sum & 0)]; // dependent, so reads cannot overlap
-        if (name != NONE) { sum += table[name] + pos[t] + kind[t + 1]; table[name] = i; }
-    }
-    result[0] = sum;
+    if (t < COUNT(st, S_LEX) && val[t] != NONE) kind[t] = name_kind[val[t]];
 }

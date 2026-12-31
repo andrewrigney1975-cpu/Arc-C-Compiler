@@ -2,13 +2,13 @@
 #include "program.h"
 
 // ---- Minimum trees -----------------------------------------------------------
-// arg: level | source << 4. Sources: 0 depth, 1 key, 2 inverted scope ends.
+// arg: level | source << 4. Sources: 0 depth, 1 key, 2 inverted scope ends, 3 conditional directives.
 kernel __attribute__((reqd_work_group_size(WG, 1, 1))) __attribute__((intel_reqd_sub_group_size(SG)))
 void tree_build(global const Ctx *C, uint arg) {
     Ctx c = *C;
-    uint level = arg & 15, source = arg >> 4, slot = source == 2 ? S_DCL : S_TOK;
-    global const uint *key = source == 0 ? c.depth : source == 1 ? c.key : c.sy_inv;
-    global uint *tree = source == 2 ? c.tree2 : c.tree;
+    uint level = arg & 15, source = arg >> 4, slot = source == 2 ? S_DCL : source == 3 ? S_DIR : S_TOK;
+    global const uint *key = source == 0 ? c.depth : source == 1 ? c.key : source == 2 ? c.sy_inv : c.dir_key;
+    global uint *tree = source == 2 ? c.tree2 : source == 3 ? c.tree3 : c.tree;
     Mins m = {key, tree, COUNT(c.st, slot), c.st[ST_CAP + slot]};
     uint i = get_global_id(0);
     if (m.n == 0 || i > (m.n - 1) >> (4 * level)) return;
@@ -35,10 +35,10 @@ PASS(br_key, S_BRK) { c->br_key[i] = c->depth[c->br_tok[i]]; }
 
 // After a stable sort by depth, partners are neighbours.
 PASS(br_pair, S_BRK) {
-    uint t = c->br_tok[i], k = c->kind[t], n = COUNT(c->st, S_BRK), files = COUNT(c->st, S_FILE);
+    uint t = c->br_tok[i], k = c->kind[t], n = COUNT(c->st, S_BRK);
     uint other = is_open(k) ? (i + 1 < n ? c->br_tok[i + 1] : NONE) : (i ? c->br_tok[i - 1] : NONE);
-    uint file = file_of(c->file_off, files, c->pos[t]);
-    if (other != NONE && (c->depth[other] != c->depth[t] || file_of(c->file_off, files, c->pos[other]) != file)) other = NONE;
+    uint unit = unit_of(c, t);
+    if (other != NONE && (c->depth[other] != c->depth[t] || unit_of(c, other) != unit)) other = NONE;
     if (is_open(k)) {
         uint want = k == '(' ? ')' : k + 2;
         if (other != NONE && c->kind[other] == want) { c->match[t] = other; c->match[other] = t; return; }
@@ -403,15 +403,8 @@ static uint block_end(constant Ctx *c, uint t) {
     uint e = c->enc[t];
     while (e != NONE && c->kind[e] == '{' && (c->bk[e] == B_STRUCT || c->bk[e] == B_ENUM)) e = c->enc[e];
     if (e != NONE) return c->match[e];
-    uint f = file_of(c->file_off, COUNT(c->st, S_FILE), c->pos[t]) + 1;
-    // The file's end-of-file token is just before the next file's first byte.
-    uint a = t, b = COUNT(c->st, S_TOK) - 1;
-    if (f == COUNT(c->st, S_FILE)) return b;
-    while (a < b) { // last token before file f
-        uint mid = a + (b - a + 1) / 2;
-        if (c->pos[mid] < c->file_off[f]) a = mid; else b = mid - 1;
-    }
-    return a;
+    uint u = unit_of(c, t) + 1; // the unit's end-of-file token is its last
+    return (u < COUNT(c->st, S_TU) ? c->tu_tok[u] : COUNT(c->st, S_TOK)) - 1;
 }
 
 // Finds the declared name, then builds the type from the inside out.
@@ -575,10 +568,10 @@ PASS(tag_links, S_TOK) {
     if (c->kind[n + 1] == '{') { c->ty_child[i] = n + 1; return; }
     uint name = c->val[n] | TAG, d = lookup(c, name, n + 1), lo = rows_from(c, name), hi = lo == NONE ? 0 : rows_to(c, name);
     if (d == NONE) { // the first mention may come before the declaration
-        uint files = COUNT(c->st, S_FILE), f = file_of(c->file_off, files, c->pos[i]);
+        uint u = unit_of(c, i);
         for (uint j = lo; j < hi && d == NONE; j++) {
             uint o = c->sy_dcl[j], end = c->dcl_scope[o];
-            if (end < i || file_of(c->file_off, files, c->pos[c->dcl_name[o]]) != f) continue;
+            if (end < i || unit_of(c, c->dcl_name[o]) != u) continue;
             if (c->kind[end] == '}' ? c->match[end] < i : true) d = o;
         }
     }
@@ -640,10 +633,10 @@ static bool internal(constant Ctx *c, uint d, uint *def) {
         if (d == NONE) return false;
     }
     uint file_end = c->dcl_scope[d];
-    uint a = c->name_lo[name], b = c->name_hi[name], start = c->file_off[file_of(c->file_off, COUNT(c->st, S_FILE), c->pos[c->dcl_name[d]])];
+    uint a = c->name_lo[name], b = c->name_hi[name], start = c->tu_tok[unit_of(c, c->dcl_name[d])];
     for (uint j = a; j < b; j++) {
         uint o = c->sy_dcl[j];
-        if (c->dcl_scope[o] != file_end || c->pos[c->dcl_name[o]] < start || !file_scope(c, o)) continue;
+        if (c->dcl_scope[o] != file_end || c->dcl_name[o] < start || !file_scope(c, o)) continue;
         if (decl_flags(c, o) & DF_STATIC) is_static = true;
         if (*def == NONE || (is_def(c, o) && !is_def(c, *def)) ||
             (is_tentative(c, o) && !is_def(c, *def) && !is_tentative(c, *def))) *def = o;
@@ -684,5 +677,5 @@ ONCE(checkpoint) {
     if (arg && c->link[L_ERRORS] == 0 && c->link[L_MAIN] == NONE) c->link[L_ERROR] = E_NO_MAIN;
     if (c->link[L_ERRORS] == 0 && c->link[L_ERROR] == 0) return;
     c->st[ST_STATE] = STATE_SOURCE_ERROR;
-    c->st[ST_PASS] = arg;
+    c->st[ST_PASS] = 0;
 }

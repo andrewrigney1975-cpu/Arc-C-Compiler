@@ -1,6 +1,7 @@
 //! Records the compiler pipeline. The host knows table sizes and pass order,
 //! but nothing about C: all decisions are made by the kernels.
-use crate::{gpu::*, pipe::Pipe, prims::Sort};
+use crate::{gpu::*, pipe::{Done, Pipe}, prims::Sort};
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 /// Slots and tables generated from `kernels/tables.txt`.
 #[allow(dead_code)]
@@ -8,12 +9,14 @@ mod tables {
     include!(concat!(env!("OUT_DIR"), "/tables.rs"));
 }
 use tables::*;
+include!(concat!(env!("OUT_DIR"), "/headers.rs"));
 
 const CHUNK_BYTES: usize = 256;
 
 /// Largest input; positions are 32-bit and the design targets 64 MiB.
 pub const MAX_SOURCE: usize = 64 << 20;
 
+#[derive(Clone)]
 pub struct Source { pub name: String, pub bytes: Vec<u8> }
 
 #[derive(Debug, PartialEq)]
@@ -26,57 +29,161 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Token { pub kind: u8, pub pos: u32, pub len: u16 }
 
-/// Source files joined into one buffer, plus tables describing them.
-struct Input { raw: Vec<u8>, names: Vec<u8>, raw_off: Vec<u32>, name_off: Vec<u32>, name_len: Vec<u32> }
+/// Where headers come from, and macros defined on the command line.
+#[derive(Clone, Default)]
+pub struct Options {
+    pub include_dirs: Vec<PathBuf>,
+    /// NAME or NAME=VALUE.
+    pub defines: Vec<String>,
+    /// Leaves out arccc's own C library headers, which are otherwise searched last.
+    pub no_builtin_headers: bool,
+}
+
+/// A header the GPU could not find in the tables: (file that includes it, `"` or `<`, name).
+type Request = (u32, u32, Vec<u8>);
+
+/// Every file of a compilation. The first two are the built-in macros and the
+/// command line. Then come the sources, then headers as the GPU asks for them.
+struct Files { list: Vec<Source>, units: usize, includes: Vec<Vec<(u32, Vec<u8>, Option<u32>)>>, by_name: HashMap<String, u32> }
+
+const FIXED_FILES: usize = 2;
+
+impl Files {
+    fn new(sources: &[Source], options: &Options) -> Self {
+        let mut line = local_date();
+        for d in &options.defines {
+            let (name, value) = d.split_once('=').unwrap_or((d, "1"));
+            line += &format!("#define {name} {value}\n");
+        }
+        let mut list = vec![
+            Source { name: "<built-in>".into(), bytes: include_bytes!("../kernels/predef.h").to_vec() },
+            Source { name: "<command line>".into(), bytes: line.into_bytes() },
+        ];
+        list.extend_from_slice(sources);
+        Files { includes: vec![vec![]; list.len()], units: sources.len(), by_name: HashMap::new(), list }
+    }
+
+    fn add(&mut self, key: String, name: String, bytes: Vec<u8>) {
+        self.by_name.insert(key, self.list.len() as u32);
+        self.list.push(Source { name, bytes });
+        self.includes.push(vec![]);
+    }
+
+    /// Looks up requested headers. A missing one is remembered, so that the GPU
+    /// can report it if it is really needed.
+    fn answer(&mut self, requests: Vec<Request>, options: &Options) -> Result<()> {
+        for (from, kind, name) in requests {
+            let row = &self.includes[from as usize];
+            if row.iter().any(|r| r.0 == kind && r.1 == name) { continue; }
+            let text = String::from_utf8_lossy(&name).into_owned();
+            let beside = Path::new(&self.list[from as usize].name).parent().map(|d| d.join(&text));
+            let places = beside.filter(|_| kind == u32::from(b'"')).into_iter().chain(options.include_dirs.iter().map(|d| d.join(&text)));
+            let mut found = None;
+            for p in places {
+                let shown = p.to_string_lossy().into_owned();
+                let key = std::path::absolute(&p).unwrap_or(p.clone()).to_string_lossy().to_lowercase();
+                if let Some(&f) = self.by_name.get(&key) { found = Some(f); break; }
+                if !p.is_file() { continue; }
+                let bytes = std::fs::read(&p).map_err(|e| Error::Input(format!("{shown}: {e}")))?;
+                found = Some(self.list.len() as u32);
+                self.add(key, shown, bytes);
+                break;
+            }
+            if let (None, false, Some((h, bytes))) = (found, options.no_builtin_headers, HEADERS.iter().find(|h| h.0.as_bytes() == name)) {
+                let key = format!("<arccc>/{h}");
+                found = Some(self.by_name.get(&key).copied().unwrap_or(self.list.len() as u32));
+                if !self.by_name.contains_key(&key) { self.add(key.clone(), key, bytes.to_vec()); }
+            }
+            self.includes[from as usize].push((kind, name, found));
+        }
+        let total: usize = self.list.iter().map(|f| f.bytes.len() + 2).sum();
+        if total > MAX_SOURCE { return Err(Error::Input(format!("sources and headers have {total} bytes; the limit is {MAX_SOURCE}"))); }
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SystemTime { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, ms: u16 }
+#[link(name = "kernel32")]
+unsafe extern "system" { fn GetLocalTime(t: *mut SystemTime); }
+
+/// Definitions of __DATE__ and __TIME__.
+fn local_date() -> String {
+    let mut t = SystemTime::default();
+    unsafe { GetLocalTime(&mut t) };
+    let month = &"JanFebMarAprMayJunJulAugSepOctNovDec"[3 * (t.month as usize - 1)..][..3];
+    format!("#define __DATE__ \"{month} {:2} {}\"\n#define __TIME__ \"{:02}:{:02}:{:02}\"\n", t.day, t.year, t.hour, t.minute, t.second)
+}
+
+/// Files joined into one buffer, plus tables describing them.
+#[derive(Default)]
+struct Input { raw: Vec<u8>, names: Vec<u8>, raw_off: Vec<u32>, name_off: Vec<u32>, name_len: Vec<u32>,
+    units: Vec<u32>, inc_first: Vec<u32>, inc_count: Vec<u32>, inc: [Vec<u32>; 4] }
 
 impl Input {
-    fn new(sources: &[Source]) -> Self {
-        let mut t = Input { raw: vec![], names: vec![], raw_off: vec![], name_off: vec![], name_len: vec![] };
-        for s in sources {
+    fn new(files: &Files) -> Self {
+        let mut t = Input { units: (0..files.units as u32).map(|u| u + FIXED_FILES as u32).collect(), ..Default::default() };
+        for (s, includes) in files.list.iter().zip(&files.includes) {
             t.raw_off.push(t.raw.len() as u32);
             t.name_off.push(t.names.len() as u32);
             t.name_len.push(s.name.len() as u32);
             t.raw.extend_from_slice(&s.bytes);
             t.raw.extend_from_slice(b"\n\0"); // ends the last line, then resets the lexer
             t.names.extend_from_slice(s.name.as_bytes());
+            t.inc_first.push(t.inc[0].len() as u32);
+            t.inc_count.push(includes.len() as u32);
+            for (kind, name, to) in includes {
+                for (column, v) in t.inc.iter_mut().zip([*kind, t.names.len() as u32, name.len() as u32, to.unwrap_or(u32::MAX)]) { column.push(v); }
+                t.names.extend_from_slice(name);
+            }
         }
+        for column in &mut t.inc { if column.is_empty() { column.push(0); } }
         assert!(t.raw.len() <= MAX_SOURCE, "caller must check MAX_SOURCE");
         t
     }
 
-    /// Starting capacities. Too small only costs a retry; the GPU reports what it needs.
-    fn guess(&self) -> [u32; SLOTS] {
-        let mut caps = [0; SLOTS];
-        let (files, bytes) = (self.raw_off.len(), self.raw.len());
+    /// Raises capacities to a guess. Too small only costs a retry; the GPU reports what it needs.
+    fn guess(&self, caps: &mut [u32; SLOTS]) {
+        let (files, bytes, units) = (self.raw_off.len(), self.raw.len(), self.units.len());
+        let room = if dump_request().is_some() { 32 } else { 1 }; // a dump is replayed where tables cannot grow
         let chunks = bytes.div_ceil(CHUNK_BYTES);
         let tokens = bytes / 3 + 64;
         for (slot, n) in [
-            (FILE, files), (RAW, bytes), (SRC, bytes), (RCHUNK, chunks), (CHUNK, chunks),
-            (REGION, chunks.div_ceil(CHUNK_BYTES)), (TOK, tokens), (NAME, (2 * tokens).next_power_of_two()),
+            (FILE, files), (RAW, bytes), (SRC, bytes + bytes / 8 + 4096), (RCHUNK, chunks), (CHUNK, chunks + chunks / 8 + 16),
+            (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
+            (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
+            (SEG, tokens / 8 + 64), (POOL, tokens * 4 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 256 * units), (ROUND, 2 + bytes / 200_000), (XROUND, 2),
             (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
-            (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 128 * (files + 1)),
+            (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
-        ] { caps[slot as usize] = n as u32; }
-        Self::derive(&mut caps);
-        caps
+        ] { caps[slot as usize] = caps[slot as usize].max(n.saturating_mul(room).min(u32::MAX as usize) as u32); }
     }
 
     /// Capacities that follow from others.
     fn derive(caps: &mut [u32; SLOTS]) {
         let at = |s: u32| caps[s as usize] as usize;
         let tree = |n: usize| n / 15 + 16;
-        let (hist, t1, t2) = (Sort::hist_len(at(BRK).max(at(DCL))), tree(at(TOK)), tree(at(DCL)));
-        for (slot, n) in [(HIST, hist), (TREE, t1), (TREE2, t2)] { caps[slot as usize] = n as u32; }
+        let (hist, t1, t2, t3) = (Sort::hist_len(at(BRK).max(at(DCL))), tree(at(TOK)), tree(at(DCL)), tree(at(DIR)));
+        // The kernels size both hash tables from these capacities.
+        let hash = |n: usize| (2 * n.max(32)).next_power_of_two();
+        let (names, macros) = (hash(at(LEX)), hash(at(EVT)));
+        for (slot, n) in [(HIST, hist), (TREE, t1), (TREE2, t2), (TREE3, t3), (NAME, names), (MAC, macros)] { caps[slot as usize] = n as u32; }
     }
 
     fn pipe(&self, gpu: &Gpu, caps: &[u32; SLOTS]) -> Result<Pipe> {
-        let mut p = Pipe::new(gpu, caps, &[(FILE, self.raw_off.len()), (RAW, self.raw.len())])?;
+        let mut caps = *caps;
+        Self::derive(&mut caps);
+        let mut p = Pipe::new(gpu, &caps, &[(FILE, self.raw_off.len()), (RAW, self.raw.len()), (TU, self.units.len()), (INC, self.inc[0].len())])?;
         p.add("raw", gpu.upload_bytes(&self.raw)?);
         p.add("names", gpu.upload_bytes(&self.names)?);
-        p.add("raw_off", gpu.upload(&self.raw_off)?);
-        p.add("name_off", gpu.upload(&self.name_off)?);
-        p.add("name_len", gpu.upload(&self.name_len)?);
+        for (name, words) in [("raw_off", &self.raw_off), ("name_off", &self.name_off), ("name_len", &self.name_len), ("tu_file", &self.units),
+            ("inc_first", &self.inc_first), ("inc_count", &self.inc_count), ("inc_kind", &self.inc[0]), ("inc_name", &self.inc[1]), ("inc_len", &self.inc[2]), ("inc_to", &self.inc[3])] {
+            p.add(name, gpu.upload(words)?);
+        }
+        p.allocate(TABLES)?;
+        p.one("link_init", "link")?;
         Ok(p)
     }
 }
@@ -85,6 +192,8 @@ impl Input {
 fn lex(p: &mut Pipe) -> Result<()> {
     p.one("splice_counts", "st")?;
     p.run(RCHUNK, "splice_count", "st raw raw_first")?;
+    p.run(RCHUNK, "raw_lines", "st raw raw_nl")?;
+    p.scan(RCHUNK, TMP, "raw_nl", "raw_nl")?;
     p.scan(RCHUNK, SRC, "raw_first", "raw_first")?;
     p.run(RCHUNK, "splice_copy", "st raw raw_first src")?;
     p.run(FILE, "splice_files", "st raw raw_first raw_off file_off")?;
@@ -95,17 +204,76 @@ fn lex(p: &mut Pipe) -> Result<()> {
     p.run(CHUNK, "lex_skip", "st src entry func")?;
     resolve(p, "skip")?;
     p.run(CHUNK, "lex_mark", "st src entry skip mark starts")?;
-    p.scan(CHUNK, TOK, "starts", "starts")?;
-    p.run(TOK, "lex_fit", "st")?; // stops here if the token tables are too small
+    p.scan(CHUNK, LEX, "starts", "starts")?;
+    p.run(LEX, "fits", "st")?; // stops here if the token tables are too small
     p.recheck();
-    p.run(CHUNK, "lex_emit", "st mark starts kind pos len")?;
+    p.run(CHUNK, "lex_emit", "st mark starts lkind lpos llen")?;
 
     p.one("name_size", "st")?;
     p.run(NAME, "name_clear", "st name_tok")?;
     p.recheck();
-    p.run(TOK, "name_intern", "st src kind pos len name_tok val")?;
-    p.run(NAME, "name_classify", "st src pos len name_tok name_kind")?;
-    p.run(TOK, "name_keywords", "st val name_kind kind")
+    names(p)?;
+    p.run(LEX, "name_keywords", "st lval name_kind lkind")
+}
+
+/// Gives each new name in LEX its ID, and finds the keywords.
+fn names(p: &mut Pipe) -> Result<()> {
+    p.run(LEX, "name_intern", "st src lkind lpos llen name_tok lval link")?;
+    p.run(NAME, "name_classify", "st src lpos llen name_tok name_kind")
+}
+
+/// Checks tables whose rows were handed out one by one.
+fn pools(p: &mut Pipe, slots: &[u32]) -> Result<()> {
+    p.one("pools", "ctx 0")?;
+    p.recheck();
+    for &s in slots { p.run(s, "fits", "st")?; }
+    p.recheck();
+    Ok(())
+}
+
+/// Tokens of all files to the tokens of each translation unit (section 6).
+fn preprocess(p: &mut Pipe) -> Result<()> {
+    p.one("lex_done", "ctx 0")?;
+    p.pass(LEX, "lex_flags", 0)?;
+    p.compact(LEX, DIR, "l1", "l0", "dir_tok")?;
+    p.pass(DIR, "dir_parse", 0)?;
+    p.scan(DIR, TMP, "d0", "dir_key")?;
+    p.pass(DIR, "dir_keys", 0)?;
+    tree(p, DIR, 3)?;
+    p.pass(DIR, "dir_links", 0)?;
+
+    p.pass(TU, "unit_init", 0)?;
+    p.one("mac_size", "st")?;
+    p.recheck();
+    p.pass(MAC, "mac_clear", 0)?;
+    let rounds = p.cap(ROUND) as u32;
+    for r in 0..rounds { p.pass(TU, "walk", r | rounds << 16)?; }
+    pools(p, &[SRC, LEX, EVT, RNG, REQ, POOL, ROUND])?;
+    p.one("need_files", "ctx 0")?;
+    checkpoint(p, false)?;
+
+    p.scan(TU, TMP, "tu_rgs", "tu_rg")?;
+    p.pass(RNG, "rng_place", 0)?;
+    p.scan(RNG, ASM, "so_len", "so_at")?;
+    p.pass(TU, "unit_text", 0)?;
+    p.pass(ASM, "asm_fill", 0)?;
+    p.compact(ASM, SEG, "a1", "a0", "seg_asm")?;
+    let rounds = p.cap(XROUND) as u32;
+    for r in 0..rounds { p.pass(SEG, "expand", r | rounds << 16)?; }
+    pools(p, &[SRC, LEX, POOL, XROUND])?;
+    p.pass(ASM, "cover_clear", 0)?;
+    p.pass(SEG, "cover_mark", 0)?;
+    p.scan(ASM, TMP, "a0", "a1")?;
+    p.pass(ASM, "cover_count", 0)?;
+    p.pass(TU, "diag_place", 1)?;
+    checkpoint(p, false)?;
+    p.scan(ASM, TOK, "a3", "a3")?;
+    p.run(TOK, "fits", "st")?;
+    p.recheck();
+    p.pass(ASM, "text_emit", 0)?;
+    p.pass(TU, "unit_tokens", 0)?;
+    names(p)?;
+    p.pass(TOK, "text_fill", 0)
 }
 
 /// Turns the chunk functions in `func` into the state at the start of each chunk.
@@ -126,55 +294,105 @@ impl Compiler {
     /// Runs only the lexer. For tests and `--tokens`. Positions refer to the
     /// source after line splicing. End-of-file tokens are left out.
     pub fn tokens(&self, sources: &[Source]) -> Result<Vec<Token>> {
-        let input = Input::new(sources);
-        let (_, tokens) = run_growing(&mut input.guess(), |caps| {
+        let files = Files { list: sources.to_vec(), units: 0, includes: vec![vec![]; sources.len()], by_name: HashMap::new() };
+        let input = Input::new(&files);
+        let mut caps = [0; SLOTS];
+        input.guess(&mut caps);
+        let (_, tokens) = run_growing(&mut caps, |caps| {
             let mut p = input.pipe(&self.gpu, caps)?;
-            p.allocate(TABLES)?;
             lex(&mut p)?;
             let (s, d) = p.finish()?;
-            let n = if s.state == State::Ok { s.count[TOK as usize] as usize } else { 0 };
-            let (kind, pos, len) = (d.bytes("kind", n)?, d.words("pos", n)?, d.bytes("len", 2 * n)?);
+            let n = if s.state == State::Ok { s.count[LEX as usize] as usize } else { 0 };
+            let (kind, pos, len) = (d.bytes("lkind", n)?, d.words("lpos", n)?, d.bytes("llen", 2 * n)?);
             let toks = (0..n).filter(|&i| kind[i] != 6).map(|i| Token { kind: kind[i], pos: pos[i], len: u16::from_le_bytes([len[2 * i], len[2 * i + 1]]) });
             Ok((s, toks.collect::<Vec<_>>()))
         })?;
         Ok(tokens)
     }
 
-    pub fn compile(&self, sources: &[Source]) -> Result<Outcome> {
-        let input = Input::new(sources);
-        run_growing(&mut input.guess(), |caps| self.attempt(&input, caps)).map(|(_, out)| out)
+    pub fn compile(&self, sources: &[Source]) -> Result<Outcome> { self.compile_with(sources, &Options::default()) }
+
+    pub fn compile_with(&self, sources: &[Source], options: &Options) -> Result<Outcome> {
+        self.build(sources, options, compile_passes, |d, s| d.bytes("out", s.count[OUT as usize] as usize))
+            .map(|r| match r { Ok(image) => Outcome::Executable(image), Err(text) => Outcome::Errors(text) })
     }
 
-    fn attempt(&self, input: &Input, caps: &[u32; SLOTS]) -> Result<(Status, Outcome)> {
-        let mut caps = *caps;
-        Input::derive(&mut caps);
-        let mut pipe = input.pipe(&self.gpu, &caps)?;
-        let p = &mut pipe;
-        p.allocate(TABLES)?;
-        p.one("link_init", "link")?;
-        p.run(FILE, "diag_init", "st file_err line line_start raw_pos")?;
-        lex(p)?;
-        syntax(p)?;
-        for phase in 0..2 { declarations(p, phase)?; }
-        resolve_types(p)?;
-        expressions(p)?;
-        generate(p)?;
-        p.run_custom("diag_size", "diag_lines", "st raw raw_first raw_off file_err line line_start raw_pos")?;
-        p.one("diag_text", "ctx")?;
-
-        let (mut status, d) = pipe.finish()?;
-        let count = |slot: u32| status.count[slot as usize] as usize;
-        let result = match status.state {
-            State::Ok => Outcome::Executable(d.bytes("out", count(OUT))?),
-            State::SourceError => {
-                let text = d.bytes("diag", count(DIAG))?;
-                status.state = State::Ok; // the pipeline itself worked
-                Outcome::Errors(String::from_utf8_lossy(&text).into_owned())
+    /// Runs only the preprocessor. Each line of the result has the tokens of one source line.
+    pub fn preprocess(&self, sources: &[Source], options: &Options) -> Result<std::result::Result<Vec<u8>, String>> {
+        self.build(sources, options, |_| Ok(()), |d, s| {
+            let (n, src) = (s.count[TOK as usize] as usize, d.bytes("src", s.count[SRC as usize] as usize)?);
+            let (pos, len, flags) = (d.words("pos", n)?, d.bytes("len", 2 * n)?, d.bytes("tflag", n)?);
+            let mut out = vec![];
+            for i in 0..n {
+                let (at, len) = (pos[i] as usize, u16::from_le_bytes([len[2 * i], len[2 * i + 1]]) as usize);
+                if src[at] == 0 { continue; } // end of a file
+                if !out.is_empty() { out.push(if flags[i] & 1 != 0 { b'\n' } else { b' ' }); }
+                out.extend_from_slice(&src[at..at + len]);
             }
-            _ => Outcome::Errors(String::new()), // run_growing retries or fails
-        };
-        Ok((status, result))
+            out.push(b'\n');
+            Ok(out)
+        })
     }
+
+    /// Preprocesses, records the passes of `more`, and fetches a result. Starts
+    /// again whenever the GPU asks for more memory or for headers.
+    fn build<T>(&self, sources: &[Source], options: &Options, more: impl Fn(&mut Pipe) -> Result<()>,
+        fetch: impl Fn(&Done, &Status) -> Result<T>) -> Result<std::result::Result<T, String>> {
+        let mut files = Files::new(sources, options);
+        let mut caps = [0; SLOTS];
+        loop {
+            let input = Input::new(&files);
+            input.guess(&mut caps);
+            let mut requests = vec![];
+            let (_, result) = run_growing(&mut caps, |caps| {
+                if caps[ROUND as usize].max(caps[XROUND as usize]) > MAX_ROUNDS {
+                    return Err(Error::Input("a macro expansion or directive sequence is too long".into()));
+                }
+                let mut p = input.pipe(&self.gpu, caps)?;
+                lex(&mut p)?;
+                preprocess(&mut p)?;
+                more(&mut p)?;
+                p.run_custom("diag_size", "diag_place", "ctx 2")?;
+                p.one("diag_text", "ctx")?;
+                let (mut status, d) = p.finish()?;
+                let result = match status.state {
+                    State::Ok => Some(Ok(fetch(&d, &status)?)),
+                    State::SourceError => {
+                        let text = d.bytes("diag", status.count[DIAG as usize] as usize)?;
+                        status.state = State::Ok; // the pipeline itself worked
+                        Some(Err(String::from_utf8_lossy(&text).into_owned()))
+                    }
+                    State::NeedFiles => { requests = read_requests(&d, &status)?; None }
+                    _ => None, // run_growing retries or fails
+                };
+                Ok((status, result))
+            })?;
+            if let Some(r) = result { return Ok(r); }
+            files.answer(requests, options)?;
+        }
+    }
+}
+
+/// Rounds after which the preprocessor gives up.
+const MAX_ROUNDS: u32 = 256;
+
+fn read_requests(d: &Done, s: &Status) -> Result<Vec<Request>> {
+    let n = s.count[REQ as usize] as usize;
+    let (from, kind, pos, len) = (d.words("req_from", n)?, d.words("req_kind", n)?, d.words("req_pos", n)?, d.words("req_len", n)?);
+    let src = d.bytes("src", s.count[SRC as usize] as usize)?;
+    let mut list: Vec<Request> = (0..n).map(|i| (from[i], kind[i], src[pos[i] as usize..][..len[i] as usize].to_vec())).collect();
+    list.sort(); // the GPU's order varies between runs
+    Ok(list)
+}
+
+fn compile_passes(p: &mut Pipe) -> Result<()> {
+    p.pass(TU, "pack_check", 0)?;
+    checkpoint(p, false)?;
+    syntax(p)?;
+    for phase in 0..2 { declarations(p, phase)?; }
+    resolve_types(p)?;
+    expressions(p)?;
+    generate(p)
 }
 
 /// Stops the pipeline here if any pass so far reported a source error.

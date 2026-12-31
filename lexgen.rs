@@ -6,7 +6,7 @@ const STR: u8 = 5; const STRE: u8 = 6; const CHR: u8 = 7; const CHRE: u8 = 8;
 const ID: u8 = 9; const NUM: u8 = 10; const NUME: u8 = 11; const DOT: u8 = 12; const DOT2: u8 = 13;
 const STATES: u8 = 14;
 
-fn word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c >= 128 }
+fn word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 128 }
 
 fn step(s: u8, c: u8) -> u8 {
     if c == 0 { return N; } // separates files, so an open comment cannot leak

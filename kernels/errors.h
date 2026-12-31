@@ -34,7 +34,25 @@
     X(E_INCOMPLETE, "the type of '%' is incomplete") \
     X(E_MEMBER, "no member named '%'") \
     X(E_TOO_COMPLEX, "declaration is too complex at '%'") \
-    X(E_NO_MAIN, "undefined symbol 'main'")
+    X(E_NO_MAIN, "undefined symbol 'main'") \
+    X(E_DIRECTIVE, "unknown directive '%'") \
+    X(E_MACRO_NAME, "expected a macro name at '%'") \
+    X(E_ELSE, "'%' comes after #else") \
+    X(E_INCLUDE, "cannot find the header '%'") \
+    X(E_INCLUDE_NAME, "expected a file name before '%'") \
+    X(E_INCLUDE_DEPTH, "headers are nested too deeply at '%'") \
+    X(E_ENDIF, "'%' has no matching #endif") \
+    X(E_NO_IF, "'%' has no matching #if") \
+    X(E_ERROR, "#error %") \
+    X(E_CONDITION, "invalid condition at '%'") \
+    X(E_ZERO, "division by zero at '%'") \
+    X(E_MACRO, "invalid macro definition at '%'") \
+    X(E_MACRO_END, "the arguments of macro '%' have no closing ')'") \
+    X(E_MACRO_FEW, "too few arguments for macro '%'") \
+    X(E_MACRO_MANY, "too many arguments for macro '%'") \
+    X(E_PASTE, "'##' in macro '%' does not form a valid token") \
+    X(E_MACRO_SIZE, "macro '%' expands to too much text") \
+    X(E_PACK, "#pragma '%' is not supported yet")
 #define X(code, text) code,
 enum { E_NONE, ERRORS(X) };
 #undef X

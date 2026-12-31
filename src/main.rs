@@ -1,7 +1,8 @@
 use arccc::{compile::*, gpu::{Error, Gpu, Result, State, StatusBlock}, prims::*};
 use std::time::Instant;
 
-const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe] [--time]
+const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe] [-I DIR]... [-D NAME[=VALUE]]... [-nostdinc] [--time]
+       arccc -E FILE.c... [-o OUT] print the preprocessed tokens
        arccc --tokens FILE.c...   print the token table
        arccc bench                time the GPU primitives";
 
@@ -22,11 +23,19 @@ fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Er
     let mut out = None;
     let mut files = vec![];
     let mut time = false;
+    let mut only_preprocess = false;
+    let mut options = Options::default();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-o" => out = Some(it.next().ok_or("-o needs a file name")?),
             "--time" => time = true,
+            "-nostdinc" => options.no_builtin_headers = true,
+            "-E" => only_preprocess = true,
+            _ if a.starts_with("-I") || a.starts_with("-D") => {
+                let value = if a.len() > 2 { a[2..].to_owned() } else { it.next().ok_or(format!("{a} needs a value"))? };
+                if a.starts_with("-I") { options.include_dirs.push(value.into()) } else { options.defines.push(value) }
+            }
             _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}").into()),
             _ => files.push(a),
         }
@@ -46,7 +55,14 @@ fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Er
         print!("{text}");
         return Ok(0);
     }
-    match compiler.compile(&sources)? {
+    if only_preprocess {
+        return Ok(match (compiler.preprocess(&sources, &options)?, out) {
+            (Ok(text), None) => { std::io::Write::write_all(&mut std::io::stdout(), &text)?; 0 }
+            (Ok(text), Some(path)) => { std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?; 0 }
+            (Err(text), _) => { eprint!("{text}"); 1 }
+        });
+    }
+    match compiler.compile_with(&sources, &options)? {
         Outcome::Executable(bytes) => {
             let path = out.map(Into::into).unwrap_or_else(|| std::path::Path::new(&sources[0].name).with_extension("exe"));
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;

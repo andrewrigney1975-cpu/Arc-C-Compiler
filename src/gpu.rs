@@ -13,6 +13,8 @@ pub enum Error {
     Driver { call: &'static str, code: u32 },
     /// The pipeline stopped itself; see `Status`.
     Pipeline(Status),
+    /// Something is wrong with the files or options.
+    Input(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -21,6 +23,7 @@ impl fmt::Display for Error {
         match self {
             Error::Driver { call, code } => write!(f, "{call} failed with 0x{code:08x}"),
             Error::Pipeline(s) => write!(f, "pipeline stopped: {:?} in pass {}", s.state, s.pass),
+            Error::Input(s) => f.write_str(s),
         }
     }
 }
@@ -361,7 +364,7 @@ const CAP: usize = NEED + SLOTS;
 const WORDS: usize = CAP + SLOTS;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum State { Ok, SourceError, NeedMemory, NeedRounds, InternalError }
+pub enum State { Ok, SourceError, NeedMemory, NeedRounds, InternalError, NeedFiles }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Status { pub state: State, pub pass: u32, pub count: Vec<u32>, pub need: Vec<u32> }
@@ -389,6 +392,7 @@ impl StatusBlock {
             1 => State::SourceError,
             2 => State::NeedMemory,
             3 => State::NeedRounds,
+            5 => State::NeedFiles,
             _ => State::InternalError,
         };
         Ok(Status { state, pass: w[1], count: w[COUNT..NEED].to_vec(), need: w[NEED..CAP].to_vec() })
@@ -401,7 +405,7 @@ pub fn run_growing<T>(caps: &mut [u32; SLOTS], mut attempt: impl FnMut(&[u32; SL
     loop {
         let (st, out) = attempt(caps)?;
         match st.state {
-            State::Ok => return Ok((st, out)),
+            State::Ok | State::NeedFiles => return Ok((st, out)),
             State::NeedMemory => {
                 let mut grew = false;
                 for (c, n) in caps.iter_mut().zip(&st.need) {
