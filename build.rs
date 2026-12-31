@@ -24,6 +24,21 @@ fn by_ext(dir: &Path, ext: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("ocloc produced no .{ext} file in {}", dir.display()))
 }
 
+/// Fails the build if a kernel contains a function call; see kernels/common.h.
+fn reject_calls(ocloc: &Path, bin: &Path, dir: &Path) {
+    let _ = fs::remove_dir_all(dir);
+    let r = Command::new(ocloc).args(["disasm", "-device", "dg2-g10", "-file"]).arg(bin).arg("-dump").arg(dir).output().unwrap();
+    assert!(r.status.success(), "cannot disassemble {}", bin.display());
+    let mut kernels = 0;
+    for p in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "asm")) {
+        kernels += 1;
+        // An instruction is `(W&f0.0) call (16|M0) ...`; the leading part is optional.
+        let calls = fs::read_to_string(&p).unwrap().lines().filter(|l| l.split_whitespace().take(3).any(|w| w == "call" || w == "calla")).count();
+        assert!(calls == 0, "{}: {calls} function calls, which can hang the GPU", p.display());
+    }
+    assert!(kernels > 0, "no kernels found in {}", bin.display());
+}
+
 /// Generates the C struct of table pointers and the matching Rust list.
 fn pipeline_tables(text: &str) -> (String, String) {
     let (mut c, mut fields, mut rust, mut rows) = (String::new(), String::new(), String::new(), String::new());
@@ -113,6 +128,7 @@ fn main() {
         if !r.status.success() {
             panic!("{} failed:\n{}{}", f.display(), String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
         }
+        reject_calls(&ocloc, &by_ext(&dir, "bin"), &out.join("asm"));
         table += &format!(
             "({name:?}, include_bytes!({:?}), include_bytes!({:?})),\n",
             by_ext(&dir, "bin"), by_ext(&dir, "spv")

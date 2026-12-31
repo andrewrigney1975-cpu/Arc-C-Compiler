@@ -24,6 +24,7 @@
     X(E_FEW_ARGS, "too few arguments at '%'") \
     X(E_MANY_ARGS, "too many arguments at '%'") \
     X(E_BREAK, "'%' is not inside a loop or switch") \
+    X(E_LABEL, "label '%' is not defined") \
     X(E_RETURN, "return value does not match the function type at '%'") \
     X(E_UNSUPPORTED, "'%' is not supported here yet") \
     X(E_SIZE, "invalid size before '%'") \

@@ -12,10 +12,10 @@
 #define THUNK 8
 
 inline uint align_up(uint x, uint a) { return (x + a - 1) & ~(a - 1); }
-inline uint text_size(const Ctx *c) { return c->link[L_CODE] - TEXT_RVA + COUNT(c->st, S_CODE); }
-inline uint rdata_size(const Ctx *c) { return c->link[L_IMPSIZE] + COUNT(c->st, S_STRS); }
-inline uint rdata_file(const Ctx *c) { return HEADERS + align_up(text_size(c), FILE_ALIGN); }
-inline uint data_file(const Ctx *c) { return rdata_file(c) + align_up(rdata_size(c), FILE_ALIGN); }
+inline uint text_size(constant Ctx *c) { return c->link[L_CODE] - TEXT_RVA + COUNT(c->st, S_CODE); }
+inline uint rdata_size(constant Ctx *c) { return c->link[L_IMPSIZE] + COUNT(c->st, S_STRS); }
+inline uint rdata_file(constant Ctx *c) { return HEADERS + align_up(text_size(c), FILE_ALIGN); }
+inline uint data_file(constant Ctx *c) { return rdata_file(c) + align_up(rdata_size(c), FILE_ALIGN); }
 
 // Import tables: directory, address table, lookup table, names. Each DLL's part
 // of the two tables ends with a zero entry.

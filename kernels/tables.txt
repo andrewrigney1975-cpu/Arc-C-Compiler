@@ -25,7 +25,7 @@ TOK    uint   t0 t1 t2 t3
 TOK    uint   depth match enc fn up aux aux2 st_end end_in
 TOK    uchar  bk stmt lab isdecl pk
 BRK    uint   br_tok br_key
-FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_dcl
+FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_labels fn_dcl
 # Declarations. t2x maps a token to the DS or DCL row starting there.
 TOK    uint   t2x use ty_child ty_n
 TOK    uchar  ty_kind
@@ -39,7 +39,8 @@ TREE2  uint   tree2
 # Expressions: every operator or operand token is a node
 TOK    uchar  role ld
 TOK    uint   tern key parent lc rc lo hi eroot ty conv
-TOK    ulong  cval
+TOK    ulong  cval num_val
+TOK    uchar  num_ty
 TOK    uchar  cst
 EXPR   uint   ex_tok
 TOK    uint   csym
@@ -51,5 +52,5 @@ REC    uchar  rec_done
 # Code generation
 TOK    uint   nocode sd off str_off tmp_off
 IMP    uint   imp_slot
-TOK    ushort self_len exit_len
+TOK    uint   self_len exit_len
 OUT    uchar  out

@@ -182,3 +182,42 @@ fn probe_sequential_walk() {
     c.run().unwrap();
     println!("{lines} directive lines: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
 }
+
+/// The A770 has no fp64, so constants use soft floating point. Neighbouring
+/// work-items take different branches on purpose: that has exposed compiler bugs.
+#[test]
+fn soft_float_matches_cpu() {
+    let gpu = Gpu::new().unwrap();
+    const N: usize = 1 << 20;
+    let mut s = 88172645463325252u64;
+    let mut next = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+    let odd = [0u64, 1, 1 << 63, 0x7ff0 << 48, 0xfff0 << 48, 0x7ff8 << 48, (1 << 52) - 1, 1 << 52, (0x7ff0 << 48) - 1, 0x3ff0 << 48];
+    let mut pick = || match next() % 8 {
+        0 => odd[(next() % 10) as usize],
+        1..4 => next(),
+        _ => next() & 0x800f_ffff_ffff_ffff | (1023 - 60 + next() % 120) << 52,
+    };
+    let (x, y): (Vec<u64>, Vec<u64>) = (0..N).map(|_| (pick(), pick())).unzip();
+    let ops: Vec<u32> = (0..N).map(|i| b"+-*/citf"[(i * 7 + i / 8) % 8] as u32).collect();
+    let bytes = |v: &[u64]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let (a, b, o, out) = (gpu.upload_bytes(&bytes(&x)).unwrap(), gpu.upload_bytes(&bytes(&y)).unwrap(), gpu.upload(&ops).unwrap(), gpu.alloc(2 * N).unwrap());
+    let mut r = gpu.recorder().unwrap();
+    r.fixed("fp_test", (N as u32).div_ceil(WG), args![&a, &b, &o, &out, N as u32]).unwrap();
+    r.finish().unwrap().run().unwrap();
+    let got = gpu.read_bytes(&out, 8 * N).unwrap();
+    let (mut wrong, mut first) = (0, String::new());
+    for i in 0..N {
+        let g = u64::from_le_bytes(got[8 * i..][..8].try_into().unwrap());
+        let (p, q) = (f64::from_bits(x[i]), f64::from_bits(y[i]));
+        let real = |v: f64| if v.is_nan() { f64::from_bits(g).is_nan() } else { v.to_bits() == g };
+        let ok = match ops[i] as u8 {
+            b'+' => real(p + q), b'-' => real(p - q), b'*' => real(p * q), b'/' => real(p / q),
+            b'c' => g as i64 == p.partial_cmp(&q).map_or(2, |o| o as i64),
+            b'i' => real(x[i] as i64 as f64),
+            b't' => p.is_nan() || p.abs() >= 9e18 || g == p as i64 as u64,
+            _ => p.is_nan() || g == (p as f32).to_bits() as u64,
+        };
+        if !ok { wrong += 1; if first.is_empty() { first = format!("{:016x} {} {:016x} gave {g:016x}", x[i], ops[i] as u8 as char, y[i]); } }
+    }
+    assert_eq!(wrong, 0, "of {N}; first: {first}");
+}

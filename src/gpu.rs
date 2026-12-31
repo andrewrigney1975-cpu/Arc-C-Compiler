@@ -1,5 +1,5 @@
 //! Device setup, buffers, and the pass recorder.
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use crate::ze::*;
 use std::{cell::RefCell, collections::HashMap, ffi::CString, fmt, ptr, rc::Rc};
 
@@ -190,7 +190,7 @@ impl Gpu {
         let desc = ListDesc { stype: LIST_DESC, next: ptr::null(), ordinal: 0, flags: 0 };
         let mut list = ptr::null_mut();
         ze!(zeCommandListCreate(self.0.ctx, self.0.dev, &desc, &mut list))?;
-        Ok(Recorder { gpu: self.clone(), list, passes: 0, profile: if self.profiling() { Some(Profile::default()) } else { None } })
+        Ok(Recorder { gpu: self.clone(), list, passes: 0, stopped: false, profile: if self.profiling() { Some(Profile::default()) } else { None } })
     }
 }
 
@@ -206,7 +206,7 @@ pub const WG: u32 = 256;
 
 /// Records passes into one command list. Buffers used by a recorded pass must
 /// outlive the resulting `Commands`.
-pub struct Recorder { gpu: Gpu, list: Handle, passes: u32, profile: Option<Profile> }
+pub struct Recorder { gpu: Gpu, list: Handle, passes: u32, stopped: bool, profile: Option<Profile> }
 
 /// One timestamp event per pass.
 #[derive(Default)]
@@ -220,6 +220,13 @@ impl Drop for Profile {
             for p in &self.pools { zeEventPoolDestroy(*p); }
         }
     }
+}
+
+/// For debugging: ARCCC_DUMP=pass=file stops before the first use of `pass` and
+/// saves every table, so tools/models/replay.c can run that pass on the CPU.
+pub fn dump_request() -> Option<(&'static str, &'static str)> {
+    static REQUEST: OnceLock<Option<String>> = OnceLock::new();
+    REQUEST.get_or_init(|| std::env::var("ARCCC_DUMP").ok()).as_deref()?.split_once('=')
 }
 
 impl Recorder {
@@ -259,8 +266,14 @@ impl Recorder {
         ze!(zeCommandListAppendBarrier(self.list, ptr::null_mut(), 0, ptr::null_mut()))
     }
 
+    fn skip(&mut self, name: &str) -> bool {
+        self.stopped |= dump_request().is_some_and(|(pass, _)| pass == name);
+        self.stopped
+    }
+
     /// Runs a kernel as a single work-item.
     pub fn single(&mut self, name: &'static str, args: &[Arg]) -> Result<()> {
+        if self.skip(name) { return Ok(()); }
         let (k, e) = (self.bind(name, 1, args)?, self.event(name)?);
         let one = GroupCount { x: 1, y: 1, z: 1 };
         ze!(zeCommandListAppendLaunchKernel(self.list, k, &one, e, 0, ptr::null_mut()))?;
@@ -269,6 +282,7 @@ impl Recorder {
 
     /// Runs a kernel over a group count fixed at record time.
     pub fn fixed(&mut self, name: &'static str, groups: u32, args: &[Arg]) -> Result<()> {
+        if self.skip(name) { return Ok(()); }
         let (k, e) = (self.bind(name, WG, args)?, self.event(name)?);
         let n = GroupCount { x: groups, y: 1, z: 1 };
         ze!(zeCommandListAppendLaunchKernel(self.list, k, &n, e, 0, ptr::null_mut()))?;
@@ -277,6 +291,7 @@ impl Recorder {
 
     /// Runs a kernel over the group count the GPU wrote to entry `index` of `sizes`.
     pub fn sized(&mut self, name: &'static str, sizes: &Buffer, index: usize, args: &[Arg]) -> Result<()> {
+        if self.skip(name) { return Ok(()); }
         assert!((index + 1) * 3 <= sizes.len);
         let (k, e) = (self.bind(name, WG, args)?, self.event(name)?);
         let at = unsafe { sizes.ptr.cast::<GroupCount>().add(index) };
@@ -301,7 +316,18 @@ impl Commands {
         let mut list = self.0.list;
         let _lock = memory_lock();
         ze!(zeCommandQueueExecuteCommandLists(q, 1, &mut list, ptr::null_mut()))?;
-        ze!(zeCommandQueueSynchronize(q, u64::MAX))
+        ze!(zeCommandQueueSynchronize(q, u64::MAX)).inspect_err(|_| self.print_stuck())
+    }
+
+    /// Names the first pass that never finished. Passes run strictly in order, so
+    /// one failed run is enough. Never bisect by rerunning: many GPU resets in a
+    /// row can take down the whole machine.
+    fn print_stuck(&self) {
+        let Some(p) = &self.0.profile else { return };
+        match p.events.iter().position(|(_, e)| unsafe { zeEventQueryStatus(*e) } != 0) {
+            Some(i) => eprintln!("pass {} of {} did not finish: {}", i + 1, p.events.len(), p.events[i].0),
+            None => eprintln!("all {} passes finished", p.events.len()),
+        }
     }
 
     /// Prints GPU time per kernel, slowest first.

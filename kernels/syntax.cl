@@ -55,7 +55,7 @@ PASS(find_enclosing, S_TOK) {
     c->enc[i] = c->depth[i] > DEPTH_BIAS ? smaller_left(&m, i, c->depth[i]) : NONE;
 }
 
-static uint brace_kind(const Ctx *c, uint t) {
+static uint brace_kind(constant Ctx *c, uint t) {
     while (t && c->kind[t - 1] == '{') t--; // `{{` nests the same kind of brace
     if (t == 0) return B_NONE;
     uint p = t - 1, k = c->kind[p];
@@ -97,7 +97,7 @@ PASS(brace_kinds, S_TOK) {
 //   lab[]      1 on labels and on the colons of labels and cases
 //   end_in[p]  innermost statement ending at token p
 
-static uint skip_to(const Ctx *c, uint t, uint want) {
+static uint skip_to(constant Ctx *c, uint t, uint want) {
     for (;; t++) {
         uint k = c->kind[t];
         if (k == want) return t;
@@ -107,6 +107,8 @@ static uint skip_to(const Ctx *c, uint t, uint want) {
 }
 
 PASS(statements, S_FUNC) {
+    uint labels = NONE;
+    c->fn_labels[i] = NONE;
     uint body = c->func_tok[i], t = body + 1, top = NONE, end;
 #define PUSH(s) { c->up[s] = top; top = s; }
 #define NEED(at, k, err) if (c->kind[at] != (k)) { fail(c, at, err); return; }
@@ -119,7 +121,7 @@ PASS(statements, S_FUNC) {
                 t++;
                 continue;
             case '}':
-                if (top == NONE) return;
+                if (top == NONE) { c->fn_labels[i] = labels; return; }
                 if (c->kind[top] != '{') { fail(c, t, E_UNEXPECTED); return; }
                 end = t;
                 break;
@@ -146,7 +148,9 @@ PASS(statements, S_FUNC) {
                 uint s = top;
                 while (s != NONE && c->kind[s] != K_SWITCH) s = c->up[s];
                 if (s == NONE) { fail(c, t, E_BREAK); return; }
-                c->aux[t] = s;
+                c->aux[t] = s; // the switch keeps a list of its labels: aux2[switch] is the last,
+                c->aux2[t] = c->aux2[s]; // aux2[label] the one before
+                c->aux2[s] = t;
                 uint at = t + 1;
                 for (;; at++) { // the colon after any complete ?: pairs
                     at = skip_to(c, at, ':');
@@ -159,12 +163,15 @@ PASS(statements, S_FUNC) {
                     if (asks == colons) break;
                 }
                 c->lab[at] = 1;
+                c->up[t] = at;
                 t = at + 1;
                 continue;
             }
             case T_ID:
                 if (c->kind[t + 1] == ':') {
                     c->lab[t] = c->lab[t + 1] = 1;
+                    c->aux2[t] = labels; // list of the function's labels
+                    labels = t;
                     t += 2;
                     continue;
                 }
@@ -222,18 +229,28 @@ PASS(statements, S_FUNC) {
     }
 }
 
+PASS(gotos, S_TOK) {
+    if (!c->lab[i] || c->kind[i] != T_ID) return;
+    bool jump = c->kind[i - 1] == K_GOTO;
+    uint l = jump ? c->fn_labels[c->fn[i] - 1] : c->aux2[i];
+    while (l != NONE && c->val[l] != c->val[i]) l = c->aux2[l];
+    if (jump && l == NONE) fail(c, i, E_LABEL);
+    else if (jump) c->aux[i - 1] = l + 1; // its colon
+    else if (l != NONE) fail(c, i, E_REDEFINED);
+}
+
 // ---- Declarations ------------------------------------------------------------
 // This runs twice. Phase 0 knows only keywords, which is enough to find every
 // typedef. Phase 1 can then tell `T * x;` from a multiplication.
 
-static bool names_type(const Ctx *c, uint t, uint phase) {
+static bool names_type(constant Ctx *c, uint t, uint phase) {
     if (is_type_word(c->kind[t]) || is_qualifier(c->kind[t])) return true;
     if (c->kind[t] != T_ID || !phase) return false;
     uint d = lookup(c, c->val[t], t);
     return d != NONE && c->dcl_kind[d] == D_TYPEDEF;
 }
 
-static uint paren_kind(const Ctx *c, uint t, uint phase) {
+static uint paren_kind(constant Ctx *c, uint t, uint phase) {
     uint q = t ? c->kind[t - 1] : 0, first = t + 1, k = c->kind[first];
     if (q == K_IF || q == K_WHILE || q == K_FOR || q == K_SWITCH) return P_CTRL;
     if (k == ')') return P_NONE; // a call or an empty parameter list
@@ -249,7 +266,7 @@ static uint paren_kind(const Ctx *c, uint t, uint phase) {
     return type ? P_TYPE : P_NONE;
 }
 
-static bool decl_start(const Ctx *c, uint t, uint phase, uint *flags) {
+static bool decl_start(constant Ctx *c, uint t, uint phase, uint *flags) {
     uint k = c->kind[t], e = c->enc[t], p = t ? c->kind[t - 1] : T_EOF;
     *flags = 0;
     if (k == T_EOF || k == ';' || is_close(k)) return false;
@@ -382,7 +399,7 @@ PASS(dcl_link, S_DCL) {
 }
 PASS(dcl_index, S_DCL) { c->t2x[c->dcl_tok[i]] = i; }
 
-static uint block_end(const Ctx *c, uint t) {
+static uint block_end(constant Ctx *c, uint t) {
     uint e = c->enc[t];
     while (e != NONE && c->kind[e] == '{' && (c->bk[e] == B_STRUCT || c->bk[e] == B_ENUM)) e = c->enc[e];
     if (e != NONE) return c->match[e];
@@ -503,15 +520,15 @@ PASS(sy_links, S_DCL) {
     c->sy_link[i] = smaller_left(&m, i, c->sy_inv[i]);
 }
 
-inline bool is_def(const Ctx *c, uint d) {
+inline bool is_def(constant Ctx *c, uint d) {
     uint k = c->kind[c->dcl_end[d]];
     return c->dcl_kind[d] == D_FUNC ? k == '{' : c->dcl_kind[d] == D_VAR && k == '=';
 }
 // `int x;` at file scope defines x unless another declaration has a value.
-inline bool is_tentative(const Ctx *c, uint d) {
+inline bool is_tentative(constant Ctx *c, uint d) {
     return c->dcl_kind[d] == D_VAR && c->enc[c->dcl_tok[d]] == NONE && !(decl_flags(c, d) & DF_EXTERN);
 }
-inline bool file_scope(const Ctx *c, uint d) { return c->enc[c->dcl_tok[d]] == NONE; }
+inline bool file_scope(constant Ctx *c, uint d) { return c->enc[c->dcl_tok[d]] == NONE; }
 
 // Rejects two declarations of one name in one scope, unless they have linkage.
 PASS(sy_check, S_DCL) {
@@ -547,7 +564,7 @@ PASS(use_names, S_TOK) {
 
 // ---- Resolving types ---------------------------------------------------------
 
-static bool tag_body(const Ctx *c, uint d) { return c->kind[c->dcl_end[d]] == '{'; }
+static bool tag_body(constant Ctx *c, uint d) { return c->kind[c->dcl_end[d]] == '{'; }
 
 // Points each mention of a struct or union at the token that stands for it: the
 // '{' of its body, or a name token if it has none.
@@ -581,7 +598,7 @@ PASS(tag_links, S_TOK) {
     c->ty_child[i] = rec;
 }
 
-static uint canon(const Ctx *c, uint t) {
+static uint canon(constant Ctx *c, uint t) {
     for (;;) {
         uint id = TY_ID(t);
         if (id < TY_REC) return t;
@@ -613,7 +630,7 @@ PASS(canon_dcls, S_DCL) {
 
 PASS(link_clear, S_NAME) { c->ext_def[i] = c->ext_tent[i] = NONE; }
 
-static bool internal(const Ctx *c, uint d, uint *def) {
+static bool internal(constant Ctx *c, uint d, uint *def) {
     // Looks at every file-scope declaration of the name in this file.
     uint name = c->val[c->dcl_name[d]];
     bool is_static = false;
@@ -634,7 +651,7 @@ static bool internal(const Ctx *c, uint d, uint *def) {
     return is_static;
 }
 
-inline bool has_linkage(const Ctx *c, uint d) {
+inline bool has_linkage(constant Ctx *c, uint d) {
     uint k = c->dcl_kind[d];
     return k == D_FUNC || (k == D_VAR && (file_scope(c, d) || (decl_flags(c, d) & DF_EXTERN)));
 }

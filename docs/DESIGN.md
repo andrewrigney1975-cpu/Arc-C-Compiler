@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2026-12-31. Milestones 0 to 5 are done; milestone 6 is next.
+Status: draft 2, 2026-12-31. Milestones 0 to 6 are done; milestone 7 is next.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -76,6 +76,10 @@ holds. In v1 a retry restarts from the beginning.
 ### 3.4 Kernel rules
 
 - Use reduce-then-scan for prefix sums, not decoupled look-back, which relies on other threads making progress.
+- **No function calls.** `common.h` inlines everything, and `build.rs` fails if a compiled kernel still contains a `call`.
+  Kernels with calls hung the GPU or gave wrong results **[tested]**. So a big routine such as expression typing may
+  appear only once or twice; `sizes.cl` shows how rows ask one shared loop for the types they need.
+- Read the table pointers (`Ctx`) from constant memory. Do not copy them.
 - Output order must be deterministic. Atomic append is allowed only if a sort follows.
 - No single kernel should run longer than 100 ms. Windows resets a GPU that stops responding
   (about 2 s by default), so long sequential work must save its state and resume in a later dispatch.
@@ -332,7 +336,8 @@ follows a precomputed link outward to the enclosing declaration of the same name
 
 ## 8. Types
 
-Each whole expression is one work-item, which visits its nodes in evaluation order and assigns types, conversions,
+Each whole expression is one work-item. Array sizes in type names and the values inside a compound literal are
+expressions of their own, so the outer one skips them; typing them twice was a race. The work-item visits its nodes in evaluation order and assigns types, conversions,
 and constant values. Member access is resolved in the same walk. A conversion is recorded on the operand it applies
 to. This replaces the level-by-level passes planned earlier, and has no depth limit.
 
@@ -344,7 +349,7 @@ is recorded 24 times. Rounds with nothing left to do cost about a microsecond.
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
 **Initialisers.** One work-item walks each initialiser, including omitted braces and designators, and gives every value an
-offset and a type. A very large table is therefore walked sequentially. Values may be numbers or addresses plus an offset.
+offset and a type. This runs after all expressions are typed, and conversions to the target type follow it. A very large table is therefore walked sequentially. Values may be numbers or addresses plus an offset.
 
 ## 9. Code generation
 
@@ -396,6 +401,10 @@ to it once the preprocessor handles those headers. Until then, v1 ships a few sm
 - **Golden output:** compile and run each test with arccc and with the installed Clang, then compare exit code and output.
 - **Stage checks:** a debug build dumps each table. Slow, simple reference models check them, starting with the lexer and expression models already written.
 - **Generated programs:** random valid programs within the subset, compared with Clang.
+- **Replay:** `ARCCC_DUMP=pass=file` saves every table just before a pass, and `tools/models/replay.c` runs that pass on the
+  CPU, where a wrong index traps and an order dependence shows. This separates our bugs from the GPU compiler's.
+- **Lost device:** run once with `--time`, which names the pass that did not finish. Never bisect by rerunning: a script
+  that did so was running when the whole machine froze.
 - **Determinism:** the same input must give identical bytes on repeated runs.
 - **Speed:** record time per pass from GPU timestamps, at 1 KB, 1 MB, and 64 MB. Compare against Clang `-O0`, and TinyCC if we install it.
 
@@ -439,6 +448,8 @@ including writing a PE file from the GPU.
 | M3 code is right | Random programs against Clang | 400 of 400 return the same value |
 | M4 code is right | Random programs with arrays, pointers, initialisers, `printf` | 600 of 600 print the same output |
 | M5 code is right | Random programs with structs, bit-fields, enums, and structs passed and returned by value | 600 of 600 print the same output, including `sizeof` |
+| M6 code is right | Random programs with floating point, `switch`, `goto`, and function pointers | 2,000 of 2,000 print the same output |
+| Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |
 | Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |

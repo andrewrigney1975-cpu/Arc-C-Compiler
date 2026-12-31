@@ -13,6 +13,8 @@ pub struct Pipe {
     rec: Recorder,
     tables: HashMap<&'static str, Buffer>,
     caps: [u32; SLOTS],
+    /// Tables in `Ctx` order, for `dump`.
+    order: Vec<&'static str>,
     sizes: Buffer,
     used: usize,
     /// Slots whose group count is already in `sizes`.
@@ -41,7 +43,7 @@ impl Pipe {
         for &(slot, n) in counts { slots[slot as usize].1 = n as u32; }
         st.reset(gpu, &slots)?;
         Ok(Pipe {
-            gpu: gpu.clone(), st, rec: gpu.recorder()?, tables: HashMap::new(), caps: *caps,
+            gpu: gpu.clone(), st, rec: gpu.recorder()?, tables: HashMap::new(), caps: *caps, order: vec![],
             sizes: gpu.alloc(3 * MAX_SIZES)?, used: 0, sized: HashMap::new(), scans: vec![], compacts: vec![], sorts: vec![],
         })
     }
@@ -64,6 +66,7 @@ impl Pipe {
                 self.add(name, b);
             }
             ptrs.push(self.tables[name].address());
+            self.order.push(name);
         }
         let words: Vec<u32> = ptrs.iter().flat_map(|p| [*p as u32, (*p >> 32) as u32]).collect();
         let ctx = self.gpu.upload(&words)?;
@@ -103,16 +106,17 @@ impl Pipe {
     /// Runs a kernel with one work-item per item of `slot`. If the slot does not
     /// fit its tables, this and all later passes do nothing.
     pub fn run(&mut self, slot: u32, kernel: &'static str, args: &str) -> Result<()> {
-        let i = match self.sized.get(&slot) {
-            Some(&i) => i,
-            None => {
-                let (i, pass) = (self.next_size(), self.rec.passes());
-                self.rec.single("size_pass", crate::args![&self.st.buf, pass, slot, WG, slot, &self.sizes, i as u32])?;
-                self.sized.insert(slot, i);
-                i
-            }
-        };
+        let i = self.size(slot)?;
         self.launch(i, kernel, args)
+    }
+
+    /// Computes the group count for `slot`, unless it is still known.
+    fn size(&mut self, slot: u32) -> Result<usize> {
+        if let Some(&i) = self.sized.get(&slot) { return Ok(i); }
+        let (i, pass) = (self.next_size(), self.rec.passes());
+        self.rec.single("size_pass", crate::args![&self.st.buf, pass, slot, WG, slot, &self.sizes, i as u32])?;
+        self.sized.insert(slot, i);
+        Ok(i)
     }
 
     fn launch(&mut self, size: usize, kernel: &'static str, args: &str) -> Result<()> {
@@ -142,7 +146,9 @@ impl Pipe {
         let c = Compact::new(&self.gpu, self.cap(slot))?;
         c.record(&mut self.rec, &self.st, slot, out_slot, &self.tables[vals], &self.tables[flags], &self.tables[out])?;
         self.compacts.push(c);
-        self.resized(out_slot);
+        // If the list overflowed, no later pass may run: its rows are incomplete.
+        self.recheck();
+        self.size(out_slot)?;
         Ok(())
     }
 
@@ -159,11 +165,19 @@ impl Pipe {
 
     /// Submits everything and returns the final status with the tables.
     pub fn finish(self) -> Result<(Status, Done)> {
-        let Pipe { gpu, st, rec, tables, scans, compacts, sorts, sizes, .. } = self;
+        let Pipe { gpu, st, rec, tables, order, scans, compacts, sorts, sizes, .. } = self;
         let cmds = rec.finish()?;
         cmds.run()?;
         drop((scans, compacts, sorts, sizes)); // not before the run
         if gpu.profiling() { cmds.print_profile()?; }
+        if let Some((_, file)) = dump_request() {
+            let mut out = vec![];
+            for b in std::iter::once(&st.buf).chain(order.iter().map(|n| &tables[n])) {
+                out.extend((b.len() as u64 * 4).to_le_bytes());
+                out.extend(gpu.read_bytes(b, b.len() * 4)?);
+            }
+            std::fs::write(file, out).unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
         Ok((st.read(&gpu)?, Done { gpu, tables }))
     }
 }

@@ -17,17 +17,17 @@ constant uchar slot_reg[7] = {3, 6, 7, 12, 13, 14, 15};
 #define SAVED 56 // bytes of preserved registers below rbp
 
 // True if node t is an argument of a call.
-static bool is_argument(const Ctx *c, uint t) {
+static bool is_argument(constant Ctx *c, uint t) {
     uint p = c->parent[t];
     return p != NONE && c->role[t] != N_ARG && (c->role[p] == N_ARG || (c->role[p] == N_CALL && c->rc[p] == t));
 }
 // Struct arguments passed by address need a copy, unless the struct is itself temporary.
-static bool copies_argument(const Ctx *c, uint t) {
+static bool copies_argument(constant Ctx *c, uint t) {
     uint r = c->role[strip_groups(c, t)];
     return is_argument(c, t) && r != N_CALL && r != N_LITERAL && by_address(c, c->ty[t]);
 }
 // Size of the frame temporary that node t needs, a multiple of 8.
-static uint temp_size(const Ctx *c, uint t) {
+static uint temp_size(constant Ctx *c, uint t) {
     uint r = c->role[t];
     if (r <= N_SEP || (r != N_LITERAL && !is_struct(c, c->ty[t]))) return 0;
     return r == N_LITERAL || r == N_CALL || copies_argument(c, t) ? (size_of(c, c->ty[t]) + 7) & ~7u : 0;
@@ -38,13 +38,14 @@ typedef struct {
     uint n;          // bytes so far
     uint at;         // code offset of the first byte
     uint spill;      // frame offset of slot 7
-    const Ctx *c;
+    constant Ctx *c;
 } Out;
 
 static void b1(Out *o, uint v) { if (o->p) o->p[o->n] = v; o->n++; }
 static void b2(Out *o, uint v) { b1(o, v & 255); b1(o, (v >> 8) & 255); }
 static void b3(Out *o, uint v) { b2(o, v); b1(o, (v >> 16) & 255); }
 static void b4(Out *o, uint v) { b2(o, v); b2(o, v >> 16); }
+static void bn(Out *o, ulong v, uint n) { for (; n; n--, v >>= 8) b1(o, (uint)v & 255); }
 static void b8(Out *o, ulong v) { b4(o, (uint)v); b4(o, (uint)(v >> 32)); }
 
 // Opcode with two registers; wide selects 64 bits.
@@ -106,10 +107,10 @@ inline bool is_wide(uint t) { return IS_PTR(t) || (is_int(t) && basic_size(t) ==
 
 // ---- Labels ------------------------------------------------------------------
 
-inline uint after_self(const Ctx *c, uint t) { return c->off[t] + c->self_len[t]; }
+inline uint after_self(constant Ctx *c, uint t) { return c->off[t] + c->self_len[t]; }
 
 // Just before node t's own exit code, once its operands are done.
-static uint node_exit(const Ctx *c, uint t) {
+static uint node_exit(constant Ctx *c, uint t) {
     uint p = c->hi[t], at = after_self(c, p);
     for (uint n = innermost(c, p); n != NONE; n = c->parent[n]) {
         if (n == t) break;
@@ -117,11 +118,11 @@ static uint node_exit(const Ctx *c, uint t) {
     }
     return at;
 }
-inline bool jumps_back(const Ctx *c, uint s) {
+inline bool jumps_back(constant Ctx *c, uint s) {
     return c->kind[s] == K_FOR || (c->kind[s] == K_WHILE && c->aux[s] == NONE);
 }
 // Just after statement s.
-static uint stmt_after(const Ctx *c, uint s) {
+static uint stmt_after(constant Ctx *c, uint s) {
     uint p = c->st_end[s], at = after_self(c, p);
     for (uint x = c->end_in[p]; x != NONE; x = c->up[x]) {
         if (jumps_back(c, x)) at += 5;
@@ -173,15 +174,60 @@ static void clear(Out *o, uint disp, uint n) {
 
 // ---- Values in rax -----------------------------------------------------------
 
-static void test_rax(Out *o, uint type) { rr(o, is_wide(type), 0x85, RAX, RAX); }
+// Floating-point values also live in integer registers and slots, as raw bits.
+// They visit xmm0 and xmm1 only for arithmetic.
+#define XMM0_FROM_RAX 0xc06e0f4866UL
+#define XMM1_FROM_RCX 0xc96e0f4866UL
+#define RAX_FROM_XMM0 0xc07e0f4866UL
+inline uint prefix(bool single) { return single ? 0xf3 : 0xf2; }
+
+static void test_rax(Out *o, uint type) { // sets the zero flag if the value is 0
+    if (is_float(type)) rr(o, type != TY_FLOAT, 0x01, RAX, RAX); // doubling drops the sign, so -0.0 is 0
+    else rr(o, is_wide(type), 0x85, RAX, RAX);
+}
 
 static bool needs_code(uint from, uint to) {
     if (to == TY_NONE || to == TY_VOID || from == to) return false;
     if (to == TY_BOOL) return true;
+    if (is_float(from) && is_float(to)) return (from == TY_FLOAT) != (to == TY_FLOAT);
+    if (is_float(from) || is_float(to)) return true;
+    if (!is_arith(to) && !IS_PTR(to)) return false;
     uint size = IS_PTR(to) ? 8 : basic_size(to), had = IS_PTR(from) ? 8 : basic_size(from);
     if (size == 4) return false;
     return size < 4 || had < 8;
 }
+
+static void int_to_float(Out *o, uint from, bool single) {
+    uint p = prefix(single);
+    if (is_wide(from) && is_unsigned(from)) { // halve large values, keeping the lowest bit for rounding
+        bn(o, 0x0778c08548UL, 5);          // test rax, rax; js +7
+        b1(o, p); bn(o, 0xc02a0f48UL, 4);  // cvtsi2sd xmm0, rax
+        bn(o, 0x15eb, 2);                  // jmp +21
+        bn(o, 0xe9d148c18948UL, 6);        // mov rcx, rax; shr rcx, 1
+        bn(o, 0xc1094801e083UL, 6);        // and eax, 1; or rcx, rax
+        b1(o, p); bn(o, 0xc12a0f48UL, 4);  // cvtsi2sd xmm0, rcx
+        b1(o, p); bn(o, 0xc0580fUL, 3);    // addsd xmm0, xmm0
+    } else {
+        if (!is_wide(from)) bn(o, is_unsigned(from) ? 0xc089 : 0xc06348, is_unsigned(from) ? 2 : 3); // extend eax to rax
+        b1(o, p); bn(o, 0xc02a0f48UL, 4);
+    }
+    bn(o, RAX_FROM_XMM0, 5);
+}
+static void float_to_int(Out *o, bool single, uint to) {
+    bn(o, XMM0_FROM_RAX, 5);
+    if (single) bn(o, 0xc05a0ff3UL, 4);    // cvtss2sd xmm0, xmm0
+    if (!(is_wide(to) && is_unsigned(to))) { bn(o, 0xc02c0f48f2UL, 5); return; } // cvttsd2si rax, xmm0
+    load_imm(o, RCX, 0x43e0000000000000UL); // 2^63
+    bn(o, XMM1_FROM_RCX, 5);
+    bn(o, 0xc12e0f66UL, 4);                // ucomisd xmm0, xmm1
+    bn(o, 0x0773, 2);                      // jae +7
+    bn(o, 0xc02c0f48f2UL, 5);
+    bn(o, 0x0eeb, 2);                      // jmp +14
+    bn(o, 0xc15c0ff2UL, 4);                // subsd xmm0, xmm1
+    bn(o, 0xc02c0f48f2UL, 5);
+    bn(o, 0x3ff8ba0f48UL, 5);              // btc rax, 63
+}
+
 static void convert_rax(Out *o, uint from, uint to) {
     if (!needs_code(from, to)) return;
     if (to == TY_BOOL) {
@@ -189,6 +235,18 @@ static void convert_rax(Out *o, uint from, uint to) {
         b3(o, 0xc0950f); // setne al
         b3(o, 0xc0b60f); // movzx eax, al
         return;
+    }
+    if (is_float(from) && is_float(to)) {
+        bn(o, XMM0_FROM_RAX, 5);
+        b1(o, prefix(from == TY_FLOAT)); bn(o, 0xc05a0f, 3); // cvtss2sd or cvtsd2ss
+        bn(o, RAX_FROM_XMM0, 5);
+        return;
+    }
+    if (is_float(to)) { int_to_float(o, from, to == TY_FLOAT); return; }
+    if (is_float(from)) {
+        float_to_int(o, from == TY_FLOAT, to);
+        if (basic_size(to) >= 4) return;
+        from = TY_LLONG;
     }
     switch (IS_PTR(to) ? 8 : basic_size(to)) {
         case 1: b3(o, is_unsigned(to) ? 0xc0b60f : 0xc0be0f); break;
@@ -199,8 +257,27 @@ static void convert_rax(Out *o, uint from, uint to) {
     }
 }
 
+static void binary_float(Out *o, uint op, bool single) {
+    uint code = op == '+' ? 0x58 : op == '-' ? 0x5c : op == '*' ? 0x59 : op == '/' ? 0x5e : 0;
+    bn(o, XMM0_FROM_RAX, 5);
+    bn(o, XMM1_FROM_RCX, 5);
+    if (code) {
+        b1(o, prefix(single)); b1(o, 0x0f); b1(o, code); b1(o, 0xc1);
+        bn(o, RAX_FROM_XMM0, 5);
+        return;
+    }
+    // Unordered sets carry, zero and parity, so test "above" with swapped operands.
+    if (!single) b1(o, 0x66);
+    bn(o, op == '<' || op == T_LE ? 0xc82e0f : 0xc12e0f, 3); // ucomisd
+    if (op == T_EQ) bn(o, 0xc820c19b0fc0940fUL, 8);          // sete al; setnp cl; and al, cl
+    else if (op == T_NE) bn(o, 0xc808c19a0fc0950fUL, 8);     // setne al; setp cl; or al, cl
+    else { b1(o, 0x0f); b1(o, op == '<' || op == '>' ? 0x97 : 0x93); b1(o, 0xc0); }
+    b3(o, 0xc0b60f);
+}
+
 // rax = rax op rcx, for operands of type t.
 static void binary(Out *o, uint op, uint t) {
+    if (is_float(t)) { binary_float(o, op, t == TY_FLOAT); return; }
     uint w = is_wide(t), u = is_unsigned(t), cc = 0;
     switch (op) {
         case '+': rr(o, w, 0x01, RCX, RAX); return;
@@ -268,22 +345,23 @@ static void store_part(Out *o, uint base, uint disp, uint type, uint bits) {
 
 // ---- Nodes -------------------------------------------------------------------
 
-inline uint step_of(const Ctx *c, uint t) { return IS_PTR(t) ? size_of(c, t - PTR) : 1; }
-inline bool direct_call(const Ctx *c, uint t) { // t is a function name being called
+inline uint step_of(constant Ctx *c, uint t) { return IS_PTR(t) ? size_of(c, t - PTR) : 1; }
+inline bool direct_call(constant Ctx *c, uint t) { // t is a function name being called
+    if (c->role[t] != N_ID) return false;
     uint p = c->parent[t], n = t;
     while (p != NONE && c->role[p] == N_GROUP) { n = p; p = c->parent[p]; }
     return p != NONE && c->role[p] == N_CALL && c->lc[p] == n && rec_kind(c, c->ty[t]) == R_FUNC;
 }
 // Positions relative to code offset 0.
-static uint func_offset(const Ctx *c, uint dcl) {
+static uint func_offset(constant Ctx *c, uint dcl) {
     uint def = c->dcl_def[dcl];
     if (def != NONE) return c->off[c->dcl_end[def]];
     return -THUNK * (c->link[L_IMPORTS] - c->imp_slot[c->dcl_imp[dcl]]); // thunks end where code starts
 }
-static uint var_offset(const Ctx *c, uint dcl) { return c->dcl_loc[c->dcl_def[dcl]] - c->link[L_CODE]; }
+static uint var_offset(constant Ctx *c, uint dcl) { return c->dcl_loc[c->dcl_def[dcl]] - c->link[L_CODE]; }
 
 static void emit_name(Out *o, uint t) {
-    const Ctx *c = o->c;
+    constant Ctx *c = o->c;
     uint d = c->use[t];
     bool fixed = has_storage(c, d);
     if (c->dcl_kind[d] == D_FUNC) mem(o, 1, 0x8d, RAX, RIP, func_offset(c, d));
@@ -296,17 +374,24 @@ static void emit_name(Out *o, uint t) {
 }
 
 // Frame offset of the temporary object that node t owns.
-static uint temp_offset(const Ctx *c, uint t) {
+static uint temp_offset(constant Ctx *c, uint t) {
     uint f = c->fn[t] - 1;
     return -(SAVED + c->fn_locals[f] + c->tmp_off[t] - c->tmp_off[c->func_tok[f]] + temp_size(c, t));
 }
 
 static void emit_call(Out *o, uint t, uint s) {
-    const Ctx *c = o->c;
+    constant Ctx *c = o->c;
     uint n = c->aux[t], fn = strip_groups(c, c->lc[t]), hidden = by_address(c, c->ty[t]);
     if (hidden) mem(o, 1, 0x8d, RCX, RBP, temp_offset(c, t)); // where to put the result
-    for (uint i = 0; i < n; i++) {
-        uint k = i + hidden;
+    uint arg = c->rc[t];
+    for (uint i = n; i-- > 0;) {
+        uint k = i + hidden, a = i ? c->rc[arg] : arg, ty = c->conv[a] != TY_NONE ? c->conv[a] : value_type(c, a);
+        if (i) arg = c->lc[arg];
+        if (k < 4 && is_float(ty)) { // variadic functions look in both kinds of register
+            get(o, RAX, s + 1 + i);
+            b4(o, 0x6e0f4866); // movq xmmK, rax
+            b1(o, 0xc0 | k << 3);
+        }
         if (k < 4) { get(o, k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : R9, s + 1 + i); continue; }
         get(o, RAX, s + 1 + i);
         b4(o, 0x24848948); // mov [rsp + disp32], rax
@@ -319,6 +404,7 @@ static void emit_call(Out *o, uint t, uint s) {
         get(o, RAX, s);
         b2(o, 0xd0ff); // call rax
     }
+    if (is_float(c->ty[t])) bn(o, RAX_FROM_XMM0, 5);
     if (!hidden && is_struct(c, c->ty[t])) { // a small struct came back in rax
         mem(o, 1, 0x89, RAX, RBP, temp_offset(c, t));
         mem(o, 1, 0x8d, RAX, RBP, temp_offset(c, t));
@@ -326,11 +412,11 @@ static void emit_call(Out *o, uint t, uint s) {
 }
 
 static void emit_node(Out *o, uint t) {
-    const Ctx *c = o->c;
+    constant Ctx *c = o->c;
     uint r = c->role[t], k = c->kind[t], ty = c->ty[t], conv = c->conv[t];
     uint s = c->sd[c->lo[t]], l = c->lc[t], x = c->rc[t];
     uint have = value_type(c, t);
-    if (is_num(c, t) && is_int(ty) && (is_atom(r) || r == N_SIZEOF) && r != N_GROUP) {
+    if (is_num(c, t) && is_arith(ty) && (is_atom(r) || r == N_SIZEOF) && r != N_GROUP) {
         uint reg = s < 7 ? slot_reg[s] : RAX;
         load_imm(o, reg, c->cval[t]); // already converted if the target is an integer
         if (s >= 7) put(o, s, RAX);
@@ -370,7 +456,10 @@ static void emit_node(Out *o, uint t) {
             else if (c->dcl_off[d]) mem(o, 1, 0x8d, RAX, RAX, c->dcl_off[d]);
             break;
         }
-        case N_NEG: get(o, RAX, s); rr(o, is_wide(ty), 0xf7, 3, RAX); break;
+        case N_NEG:
+            get(o, RAX, s);
+            if (is_float(ty)) { if (ty == TY_FLOAT) bn(o, 0x1ff8ba0fUL, 4); else bn(o, 0x3ff8ba0f48UL, 5); break; } // btc: flip the sign
+            rr(o, is_wide(ty), 0xf7, 3, RAX); break;
         case N_NOT: get(o, RAX, s); rr(o, is_wide(ty), 0xf7, 2, RAX); break;
         case N_LNOT:
             get(o, RAX, s);
@@ -384,8 +473,13 @@ static void emit_node(Out *o, uint t) {
             get(o, R8, s);
             load_part(o, R8, 0, ty, bits);
             if (r == N_POSTINC || r == N_POSTDEC) put(o, s, RAX);
-            b2(o, 0x0548); b4(o, step); // add rax, step
-            convert_rax(o, TY_LLONG, ty);
+            if (is_float(ty)) {
+                load_imm(o, RCX, ty == TY_FLOAT ? 0x3f800000 : 0x3ff0000000000000UL); // 1.0
+                binary(o, r == N_PREINC || r == N_POSTINC ? '+' : '-', ty);
+            } else {
+                b2(o, 0x0548); b4(o, step); // add rax, step
+                convert_rax(o, TY_LLONG, ty);
+            }
             store_part(o, R8, 0, ty, bits);
             if (r == N_POSTINC || r == N_POSTDEC) in_rax = false;
             break;
@@ -459,10 +553,10 @@ static void emit_node(Out *o, uint t) {
 
 // ---- Statement tokens and short-circuit operators -----------------------------
 
-inline bool returns_zero(const Ctx *c, uint f) { return c->fn_dcl[f] == c->link[L_MAIN]; }
+inline bool returns_zero(constant Ctx *c, uint f) { return c->fn_dcl[f] == c->link[L_MAIN]; }
 
 static void prologue(Out *o, uint f) {
-    const Ctx *c = o->c;
+    constant Ctx *c = o->c;
     uint spills = c->fn_slots[f] > 7 ? c->fn_slots[f] - 7 : 0;
     uint size = SAVED + c->fn_locals[f] + c->fn_temps[f] + 8 * spills + 8 * max(c->fn_args[f], 4u);
     size = (size + 15) & ~15u;
@@ -482,6 +576,10 @@ static void prologue(Out *o, uint f) {
     mem(o, 1, 0x89, RDX, RBP, 24);
     mem(o, 1, 0x89, R8, RBP, 32);
     mem(o, 1, 0x89, R9, RBP, 40);
+    uint type = c->dcl_type[c->fn_dcl[f]] - TY_REC, k = by_address(c, c->ty_child[type]);
+    Params q = params_begin(c, type);
+    for (uint p = params_next(c, &q); p != NONE && k < 4; p = params_next(c, &q), k++)
+        if (is_float(c->dcl_type[p])) { b1(o, 0x66); mem(o, 0, 0x0fd6, k, RBP, 16 + 8 * k); } // movq [home], xmmK
 }
 static void epilogue(Out *o, uint f) {
     if (returns_zero(o->c, f)) b2(o, 0xc031); // main returns 0 by default
@@ -496,11 +594,11 @@ static void branch(Out *o, uint slot, uint type, uint cc, uint target) {
     jump_if(o, cc, target);
 }
 
-inline uint object_offset(const Ctx *c, uint own) { return own & SYM_STR ? temp_offset(c, own & ~SYM_STR) : c->dcl_loc[own]; }
+inline uint object_offset(constant Ctx *c, uint own) { return own & SYM_STR ? temp_offset(c, own & ~SYM_STR) : c->dcl_loc[own]; }
 
 // Stores the value of an initialising expression in its object.
 static void emit_init(Out *o, uint root) {
-    const Ctx *c = o->c;
+    constant Ctx *c = o->c;
     uint ty = c->ini_ty[root], at = object_offset(c, c->ini_own[root]) + c->ini_off[root];
     get(o, RAX, c->sd[c->lo[root]]);
     if (is_scalar(ty)) { store_part(o, RBP, at, ty, c->ini_bits[root]); return; }
@@ -511,7 +609,7 @@ static void emit_init(Out *o, uint root) {
 }
 
 static void emit_self(Out *o, uint t) {
-    const Ctx *c = o->c;
+    constant Ctx *c = o->c;
     if (c->kind[t] == '{' && c->bk[t] == B_INIT && c->kind[t - 1] == ')') { // compound literal
         uint n = c->match[t - 1];
         clear(o, temp_offset(c, n), size_of(c, c->ty[n]));
@@ -545,6 +643,17 @@ static void emit_self(Out *o, uint t) {
         else if (c->kind[s] == K_WHILE) {
             if (c->aux[s] == NONE) branch(o, 0, type, CC_Z, stmt_after(c, s));
             else branch(o, 0, type, CC_NZ, c->off[c->aux[s]]);
+        } else if (c->kind[s] == K_SWITCH) { // compare with each case in turn
+            uint ty = promote(type), other = stmt_after(c, s);
+            get(o, RAX, 0);
+            for (uint l = c->aux2[s]; l != NONE; l = c->aux2[l]) {
+                uint colon = c->up[l];
+                if (c->kind[l] == K_DEFAULT) { other = after_self(c, colon); continue; }
+                load_imm(o, RCX, wrap(c->cval[c->eroot[colon]], ty));
+                rr(o, is_wide(ty), 0x39, RCX, RAX);
+                jump_if(o, CC_Z, after_self(c, colon));
+            }
+            jump(o, other);
         }
         return;
     }
@@ -570,6 +679,7 @@ static void emit_self(Out *o, uint t) {
         if (root == NONE) return;
         if (c->kind[before] == K_RETURN) {
             get(o, RAX, 0);
+            if (is_float(c->conv[root] != TY_NONE ? c->conv[root] : type)) bn(o, XMM0_FROM_RAX, 5);
             if (is_struct(c, type)) {
                 uint n = size_of(c, type);
                 if (by_address(c, type)) {
@@ -586,6 +696,7 @@ static void emit_self(Out *o, uint t) {
         case '{': if (c->bk[t] == B_FUNC) prologue(o, f + 1); break;
         case '}': if (c->bk[c->match[t]] == B_FUNC) epilogue(o, f); break;
         case K_ELSE: jump(o, stmt_after(c, c->aux[t])); break;
+        case K_GOTO: jump(o, after_self(c, c->aux[t])); break;
         case K_BREAK: jump(o, stmt_after(c, c->aux[t])); break;
         case K_CONTINUE: {
             uint s = c->aux[t];
@@ -596,7 +707,7 @@ static void emit_self(Out *o, uint t) {
 
 // ---- Passes ------------------------------------------------------------------
 
-static bool in_function(const Ctx *c, uint t) {
+static bool in_function(constant Ctx *c, uint t) {
     uint f = c->fn[t] + (c->bk[t] == B_FUNC);
     return f && t <= c->match[c->func_tok[f - 1]];
 }
@@ -679,7 +790,6 @@ PASS(param_offsets, S_FUNC) {
         c->dcl_loc[p] = 16 + 8 * k++;
         if (c->dcl_name[p] == NONE) fail(c, c->dcl_end[p], E_NAME);
     }
-    if (q.variadic) fail(c, c->func_tok[i], E_UNSUPPORTED);
 }
 PASS(frame_needs, S_TOK) {
     if (c->nocode[i] || c->role[i] <= N_SEP) return;
@@ -709,7 +819,7 @@ PASS(gen_code, S_TOK) {
 
 // ---- Imports, strings and static data ----------------------------------------
 
-static uint find_import(const Ctx *c, uint t) {
+static uint find_import(constant Ctx *c, uint t) {
     uint a = 0, b = IMPORT_COUNT, len = c->len[t];
     while (a < b) {
         uint mid = (a + b) / 2, at = import_at[mid], n = import_at[mid + 1] - at, i = 0;
@@ -770,7 +880,7 @@ PASS(data_sizes, S_DCL) {
 
 static void write_value(global uchar *p, ulong v, uint n) { for (uint i = 0; i < n; i++) p[i] = (uchar)(v >> 8 * i); }
 
-static void write_chars(const Ctx *c, uint t, global uchar *p, uint room) {
+static void write_chars(constant Ctx *c, uint t, global uchar *p, uint room) {
     Chars s = chars_begin(c, t);
     uint ch, w = s.wide ? 2 : 1;
     for (; room >= w && chars_next(c, &s, &ch); room -= w, p += w) write_value(p, ch, w);

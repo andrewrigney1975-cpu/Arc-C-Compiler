@@ -14,6 +14,12 @@
 #define SG 16
 #define WG 256
 #define NUM_SG (WG / SG)
+// Kernels must not contain function calls: with them, some passes finished all
+// their work and then hung the GPU, and others gave wrong results. Intel's
+// compiler adds calls by itself unless told to inline, and build.rs checks that
+// none are left. So a large function may be used in only one or two places.
+#define static static __attribute__((always_inline))
+#define inline static
 #define GROUP_KERNEL \
     __attribute__((reqd_work_group_size(WG, 1, 1))) \
     __attribute__((intel_reqd_sub_group_size(SG))) kernel void

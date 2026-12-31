@@ -3,8 +3,10 @@
 Usage: python fuzz.py path/to/arccc.exe [count] [first seed]
 Programs avoid undefined behaviour: unsigned arithmetic, masked shifts, and
 guarded division. A failing program is kept and its path printed.
+Each lost device is a GPU reset, and many in quick succession can hang Windows,
+so the run pauses after one and stops after three. `arccc --time` names the pass.
 """
-import os, random, subprocess, sys, tempfile
+import os, random, subprocess, sys, tempfile, time
 CLANG = os.environ.get("ARCCC_CLANG", r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin\compiler\clang.exe")
 # Intel's Clang links against its own libraries.
 LIB = os.path.normpath(os.path.join(os.path.dirname(CLANG), "..", "..", "lib"))
@@ -12,7 +14,7 @@ TYPES = ["char", "unsigned char", "short", "unsigned short", "int", "unsigned", 
 
 class Gen:
     def __init__(s, seed):
-        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.structs = []; s.fields = []
+        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.structs = []; s.fields = []; s.reals = []; s.real_funcs = []
     def const(s):
         v = s.r.choice([s.r.randint(0, 9), s.r.randint(0, 300), s.r.getrandbits(31), s.r.getrandbits(63)])
         return s.r.choice([str(v), hex(v)]) + s.r.choice(["", "u", "ull"])
@@ -45,8 +47,29 @@ class Gen:
         if k == 1: return " = {" + ", ".join(s.const() for _ in range(s.r.randint(1, 8))) + "}"
         if k == 2: return f" = {{{s.const()}, [{s.r.randint(2, 6)}] = {s.const()}, {s.const()}}}"
         return " = {" + ", ".join(f"[{i}] = {s.const()}" for i in s.r.sample(range(8), 3)) + "}"
+    def real_const(s):
+        r = s.r; k = r.randrange(8)
+        if k == 0: return r.choice(["0.0", "1.0", ".5", "3.", "1e308", "5e-324", "2.2250738585072014e-308", "0x1.8p-3", "0x.fffp10", "1e-400", "0.1f", "3.4e38f", "1e-45f"])
+        text = "".join(r.choice("0123456789") for _ in range(r.randint(1, 25)))
+        i = r.randint(0, len(text)); text = text[:i] + "." + text[i:]
+        if r.random() < .5: text += f"e{r.choice(['', '+', '-'])}{r.randint(0, r.choice([5, 40, 300]))}"
+        return text + r.choice(["", "", "", "f", "L"])
+    def real(s, d, vs, fold=False):
+        """A floating expression. With fold it is a constant one."""
+        r = s.r
+        if d <= 0 or r.random() < .2: return r.choice(s.reals) if s.reals and not fold and r.random() < .6 else s.real_const()
+        e = lambda: s.real(d - 1, vs, fold)
+        k = r.randrange(9)
+        if k < 5: return f"({e()} {r.choice('+-*/')} {e()})"
+        if k == 5: return f"(- {e()})" if r.random() < .5 else f"({r.choice(['float', 'double'])}){e()}"
+        if k == 6: return f"({e()} {r.choice(['<', '>=', '==', '!='])} {e()} ? {e()} : {e()})"
+        if k == 7: return f"({r.choice(['double', 'float'])})({s.const() if fold else s.expr(d - 1, vs)})"
+        if s.real_funcs and not fold: return f"{r.choice(s.real_funcs)}({e()}, {s.expr(d - 1, vs)}, {e()})"
+        return f"({e()} + {s.r.randint(-9, 9)})"
     def expr(s, d, vs):
         r = s.r
+        if d > 0 and s.reals and r.random() < .1:
+            return f"clip({s.real(d - 1, vs)})" if r.random() < .5 else f"({s.real(d - 1, vs)} {r.choice(['<', '>', '<=', '>=', '==', '!='])} {s.real(d - 1, vs)})"
         if d > 0 and s.arrays and r.random() < .12: return s.element(d, vs)
         if s.fields and r.random() < .15: return r.choice(s.fields)
         if d <= 0 or r.random() < .15: return r.choice(vs) if vs and r.random() < .7 else s.const()
@@ -69,7 +92,18 @@ class Gen:
     def block(s, d, vs, wr, loops):
         r, out, vs, wr = s.r, [], list(vs), list(wr)
         for _ in range(r.randint(1, 4)):
-            k = r.randrange(12)
+            k = r.randrange(15)
+            if k == 12:
+                cases = r.sample(range(8), r.randint(1, 5)); body = ""
+                for c in cases:
+                    body += f"case {c}{r.choice(['', 'u', 'll', ' + 0'])}: {s.block(max(d - 1, 0), vs, wr, loops)} {r.choice(['break;', 'break;', ''])}\n"
+                    if r.random() < .2 and "default" not in body: body += f"default: {s.block(0, vs, wr, loops)}\n"
+                out.append(f"switch (({r.choice(['int', 'long long', 'unsigned char'])})({s.expr(2, vs)}) & {r.choice([7, 15])}) {{ {body} }}"); continue
+            if k == 13:
+                s.n += 1; l = f"L{s.n}"
+                out.append(f"if ({s.expr(1, vs)}) goto {l};\n{s.block(max(d - 1, 0), vs, wr, False)}\n{l}: ;"); continue
+            if k == 14 and not s.shared and s.reals:
+                out.append(f"{r.choice(s.reals)} {r.choice(['=', '+=', '-=', '*='])} {s.real(3, vs)};" if r.random() < .8 else f"{r.choice(s.reals)}{r.choice(['++', '--'])};"); continue
             if k == 9 and s.arrays[s.shared:]:
                 out.append(f"{s.element(2, vs, True)} {r.choice(['=', '^=', '+=', '|='])} (unsigned)({s.expr(2, vs)});")
             elif k == 10:
@@ -116,11 +150,25 @@ class Gen:
             text += f"struct s{k} mk{k}(struct s{k} a, {s.r.choice(TYPES)} x, struct s{k} *b) {{ a{a} {s.r.choice(['=', '+=', '^='])} (unsigned)({s.expr(2, ['x'])}); {s.r.choice(['return a;', 'if (x & 1) return *b; return a;', f'struct s{k} c = a; c{b} = (unsigned)x; return c;'])} }}\n"
             s.fields = keep
         s.shared = len(s.arrays)
+        text += "typedef union { double d; unsigned long long u; } Bits;\nstatic unsigned long long bits(double d) { Bits b; b.d = d; return d != d ? 1 : b.u; }\n"
+        text += "static int clip(double d) { return d > -2e9 && d < 2e9 ? (int)d : 7; }\n"
+        if s.r.random() < .7:
+            for _ in range(3): s.n += 1; g = f"r{s.n}"; text += f"{s.r.choice(['double', 'float'])} {g} = {s.real(3, [], True)};\n"; s.reals.append(g)
+            for i in range(2):
+                keep = s.reals; s.reals = keep + ["x", "y"]
+                text += f"{s.r.choice(['double', 'float'])} fr{i}({s.r.choice(['double', 'float'])} x, {s.r.choice(TYPES)} n, {s.r.choice(['double', 'float'])} y) {{ return {s.real(3, ['n'])}; }}\n"
+                s.reals = keep; s.real_funcs.append(f"fr{i}")
         for i in range(s.r.randint(2, 6)):
             n = s.r.randint(0, 6); ps = [f"p{j}" for j in range(n)]
             sig = ", ".join(f"{s.r.choice(TYPES)} {p}" for p in ps) or "void"
-            text += f"{s.r.choice(TYPES)} f{i}({sig}) {{ unsigned long long acc = {s.const()};\n{s.block(2, ps + ['acc'] + s.scalars, ps + ['acc'], False)}\nreturn acc ^ ({s.expr(3, ps + ['acc'] + s.scalars)}); }}\n"
+            ret = s.r.choice(TYPES)
+            text += f"{ret} f{i}({sig}) {{ unsigned long long acc = {s.const()};\n{s.block(2, ps + ['acc'] + s.scalars, ps + ['acc'], False)}\nreturn acc ^ ({s.expr(3, ps + ['acc'] + s.scalars)}); }}\n"
             s.funcs.append((f"f{i}", n))
+            if s.r.random() < .5: # the same function and a twin, called through pointers
+                text += f"{ret} twin{i}({sig}) {{ return {s.expr(2, ps + s.scalars)}; }}\n"
+                text += f"typedef {ret} F{i}({sig});\nstatic {ret} (*t{i}[2])({sig}) = {{f{i}, &twin{i}}};\n"
+                text += f"F{i} *pick{i}(int n) {{ F{i} *p = n & 1 ? twin{i} : f{i}; return n > 5 && p == t{i}[0] ? *t{i} : p; }}\n"
+                s.funcs += [(f"{s.r.choice([f't{i}[{k}]', f'(*t{i}[{k}])', f'pick{i}({s.r.randint(0, 9)})', f'(*pick{i}({s.r.randint(0, 9)}))'])}", n) for k in range(2)]
         text += "int main() { unsigned long long h = 7;\n"
         s.shared = 0; text += s.block(3, s.scalars + ['h'], s.scalars + ['h'], False) + "\n"
         for o, k in objects:
@@ -131,6 +179,7 @@ class Gen:
                     f"h ^= (unsigned long long)mk{k}({o}, 3, &{o}){w};", f"{{ struct s{k} t[2] = {{{o}, {s.values(k)}}}; {o} = t[{s.expr(1, s.scalars)} ? 0 : 1]; }}"]) + "\n"
         for f, n in s.funcs:
             for _ in range(3): text += f"h = h * 31 + {f}({', '.join(s.const() for _ in range(n))});\n"
+        for g in s.reals: text += f'printf("{g} %016llx\\n", bits({g}));\n'
         for g in s.scalars: text += f'printf("{g} %lld\\n", (long long){g});\n'
         for o, k in objects:
             text += f'printf("{o} size %d\\n", (int)sizeof {o});\n'
@@ -140,13 +189,20 @@ class Gen:
 
 def main():
     exe = os.path.abspath(sys.argv[1]); count = int(sys.argv[2]) if len(sys.argv) > 2 else 100; first = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-    d = tempfile.mkdtemp(prefix="fuzz-", dir=os.path.dirname(exe)); bad = 0
+    os.environ["TMP"] = os.environ["TEMP"] = os.path.dirname(exe) # Clang's temporary files
+    d = tempfile.mkdtemp(prefix="fuzz-", dir=os.path.dirname(exe)); bad = lost = 0
     for seed in range(first, first + count):
         src = os.path.join(d, f"{seed}.c"); a, b = src[:-2] + "-a.exe", src[:-2] + "-b.exe"
         open(src, "w").write(Gen(seed).program())
-        subprocess.run([CLANG, "-std=c99", "-O1", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src], check=True)
+        subprocess.run([CLANG, "-std=c99", "-O1", "-ffp-model=precise", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src], check=True)
         r = subprocess.run([exe, src, "-o", a], capture_output=True, text=True)
-        if r.returncode: print(f"seed {seed}: arccc failed: {r.stderr.strip()[:200]}  {src}"); bad += 1; continue
+        if r.returncode:
+            print(f"seed {seed}: arccc failed: {r.stderr.strip()[:200]}  {src}", flush=True); bad += 1
+            if "0x70000001" in r.stderr:
+                lost += 1
+                if lost == 3: sys.exit(f"stopped at seed {seed}: the GPU was reset 3 times")
+                time.sleep(60)
+            continue
         try: x, y = ((r.returncode, r.stdout) for r in (subprocess.run([p], timeout=20, capture_output=True) for p in (a, b)))
         except subprocess.TimeoutExpired: print(f"seed {seed}: timeout {src}"); bad += 1; continue
         if x != y: print(f"seed {seed}: output differs  {src}"); bad += 1

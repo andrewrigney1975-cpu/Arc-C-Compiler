@@ -61,22 +61,21 @@ enum {
 // ---- Pass definitions --------------------------------------------------------
 // PASS(name, slot) { body } runs the body for each row `i` of `slot`.
 // ONCE(name) { body } runs the body as one work-item. Both do nothing after an
-// error. `arg` is a number chosen by the host.
+// error. `arg` is a number chosen by the host. The table pointers stay in constant
+// memory: a private copy costs every thread 16 KB once functions are not inlined.
 #define PASS(name, slot) \
-    static void name##_item(const Ctx *c, uint i, uint arg); \
-    GROUP_KERNEL name(global const Ctx *C, uint arg) { \
-        Ctx c = *C; \
+    static void name##_item(constant Ctx *c, uint i, uint arg); \
+    GROUP_KERNEL name(constant Ctx *c, uint arg) { \
         uint i = get_global_id(0); \
-        if (i < COUNT(c.st, slot)) name##_item(&c, i, arg); \
+        if (i < COUNT(c->st, slot)) name##_item(c, i, arg); \
     } \
-    static void name##_item(const Ctx *c, uint i, uint arg)
+    static void name##_item(constant Ctx *c, uint i, uint arg)
 #define ONCE(name) \
-    static void name##_once(const Ctx *c, uint arg); \
-    kernel void name(global const Ctx *C, uint arg) { \
-        Ctx c = *C; \
-        if (c.st[ST_STATE] == STATE_OK) name##_once(&c, arg); \
+    static void name##_once(constant Ctx *c, uint arg); \
+    kernel void name(constant Ctx *c, uint arg) { \
+        if (c->st[ST_STATE] == STATE_OK) name##_once(c, arg); \
     } \
-    static void name##_once(const Ctx *c, uint arg)
+    static void name##_once(constant Ctx *c, uint arg)
 
 #define ATOMIC(p) ((volatile global uint *)&(p))
 
@@ -93,7 +92,7 @@ inline uint file_of(global const uint *file_off, uint files, uint pos) {
 }
 
 // Reports an error at token t. Each file keeps only its earliest error.
-static void fail(const Ctx *c, uint t, uint code) {
+static void fail(constant Ctx *c, uint t, uint code) {
     uint at = c->pos[t], f = file_of(c->file_off, COUNT(c->st, S_FILE), at);
     if (c->kind[t] == T_EOF) at--; // the newline added after the last line
     atom_min((volatile global ulong *)&c->file_err[f], (ulong)at << 32 | code);
@@ -169,7 +168,7 @@ static uint smaller_right(const Mins *m, uint i, uint limit) {
     }
 }
 
-inline Mins token_mins(const Ctx *c, global const uint *key) {
+inline Mins token_mins(constant Ctx *c, global const uint *key) {
     Mins m = {key, c->tree, COUNT(c->st, S_TOK), c->st[ST_CAP + S_TOK]};
     return m;
 }
@@ -216,8 +215,8 @@ inline bool is_float(uint t) { return t >= TY_FLOAT && t <= TY_LDOUBLE; }
 inline bool is_arith(uint t) { return t >= TY_BOOL && t <= TY_LDOUBLE; }
 inline bool is_scalar(uint t) { return is_arith(t) || IS_PTR(t); }
 inline bool is_unsigned(uint t) { return IS_PTR(t) || t == TY_BOOL || (is_int(t) && t >= TY_UCHAR && (t & 1)); }
-inline uint rec_kind(const Ctx *c, uint t) { return t < PTR && t >= TY_REC ? c->ty_kind[t - TY_REC] : R_NOTHING; }
-inline bool is_struct(const Ctx *c, uint t) { uint k = rec_kind(c, t); return k == R_STRUCT || k == R_UNION; }
+inline uint rec_kind(constant Ctx *c, uint t) { return t < PTR && t >= TY_REC ? c->ty_kind[t - TY_REC] : R_NOTHING; }
+inline bool is_struct(constant Ctx *c, uint t) { uint k = rec_kind(c, t); return k == R_STRUCT || k == R_UNION; }
 
 inline uint basic_size(uint t) {
     switch (t) {
@@ -233,7 +232,7 @@ inline uint basic_size(uint t) {
 inline uint plain_char(uint t) { return t == TY_UCHAR ? TY_CHAR : t; }
 
 // Size in bytes, or UNKNOWN for incomplete types.
-static uint size_of(const Ctx *c, uint t) {
+static uint size_of(constant Ctx *c, uint t) {
     uint count = 1;
     for (;;) {
         if (IS_PTR(t)) return count * 8;
@@ -253,7 +252,7 @@ static uint size_of(const Ctx *c, uint t) {
 }
 
 // The type `*p` has; TY_NONE if p is not a pointer or array.
-inline uint pointee(const Ctx *c, uint t) {
+inline uint pointee(constant Ctx *c, uint t) {
     if (IS_PTR(t)) return t - PTR;
     return rec_kind(c, t) == R_ARRAY ? c->ty_child[t - TY_REC] : TY_NONE;
 }
@@ -271,11 +270,11 @@ inline uint pointee(const Ctx *c, uint t) {
 enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT, D_TAG }; // dcl_kind
 
 #define TAG 0x80000000u // added to a name to look among struct, union and enum tags
-inline uint rows_from(const Ctx *c, uint name) { return name & TAG ? c->tag_lo[name & ~TAG] : c->name_lo[name]; }
-inline uint rows_to(const Ctx *c, uint name) { return name & TAG ? c->tag_hi[name & ~TAG] : c->name_hi[name]; }
+inline uint rows_from(constant Ctx *c, uint name) { return name & TAG ? c->tag_lo[name & ~TAG] : c->name_lo[name]; }
+inline uint rows_to(constant Ctx *c, uint name) { return name & TAG ? c->tag_hi[name & ~TAG] : c->name_hi[name]; }
 
 // The declaration of `name` visible at token t, as a DCL row, or NONE.
-static uint lookup(const Ctx *c, uint name, uint t) {
+static uint lookup(constant Ctx *c, uint name, uint t) {
     uint lo = rows_from(c, name);
     if (lo == NONE) return NONE;
     uint a = lo, b = rows_to(c, name); // last row declared before t
@@ -290,35 +289,35 @@ static uint lookup(const Ctx *c, uint name, uint t) {
 }
 
 // First DCL row at or after token t.
-static uint first_dcl(const Ctx *c, uint t) {
+static uint first_dcl(constant Ctx *c, uint t) {
     uint a = 0, b = COUNT(c->st, S_DCL);
     while (a < b) { uint mid = (a + b) / 2; if (c->dcl_tok[mid] < t) a = mid + 1; else b = mid; }
     return a;
 }
 // The first member at or after row d of the struct whose '{' is `brace`, or NONE.
-static uint next_member(const Ctx *c, uint brace, uint d) {
+static uint next_member(constant Ctx *c, uint brace, uint d) {
     uint n = COUNT(c->st, S_DCL), end = c->match[brace];
     for (; d < n && c->dcl_tok[d] < end; d++) if (c->enc[c->dcl_tok[d]] == brace && c->dcl_kind[d] == D_MEMBER) return d;
     return NONE;
 }
 
-inline uint decl_flags(const Ctx *c, uint d) { return c->dcl_ds[d] == NONE ? 0 : c->ds_flags[c->dcl_ds[d]]; }
+inline uint decl_flags(constant Ctx *c, uint d) { return c->dcl_ds[d] == NONE ? 0 : c->ds_flags[c->dcl_ds[d]]; }
 // True for variables that live in the image rather than in a frame.
-inline bool has_storage(const Ctx *c, uint d) {
+inline bool has_storage(constant Ctx *c, uint d) {
     return c->dcl_kind[d] == D_VAR && (c->enc[c->dcl_tok[d]] == NONE || (decl_flags(c, d) & (DF_STATIC | DF_EXTERN)));
 }
 
 // Walks the parameters of the function type whose '(' is token p.
-typedef struct { uint tok; bool unprototyped, variadic; } Params;
+typedef struct { uint tok, unprototyped, variadic; } Params;
 
-inline Params params_begin(const Ctx *c, uint p) {
+inline Params params_begin(constant Ctx *c, uint p) {
     Params q = {p + 1, false, false};
     if (c->kind[p + 1] == ')') { q.unprototyped = true; q.tok = NONE; }
     else if (c->kind[p + 1] == K_VOID && c->kind[p + 2] == ')') q.tok = NONE;
     return q;
 }
 // Returns the DCL row of the next parameter, or NONE at the end.
-static uint params_next(const Ctx *c, Params *q) {
+static uint params_next(constant Ctx *c, Params *q) {
     if (q->tok == NONE) return NONE;
     if (c->kind[q->tok] == T_ELLIPSIS) { q->variadic = true; q->tok = NONE; return NONE; }
     uint d = c->t2x[c->ds_end[c->t2x[q->tok]]], end = c->dcl_end[d];
@@ -344,7 +343,7 @@ inline bool is_atom(uint r) { return r >= N_ID && r <= N_LITERAL; }
 inline uint base_operator(uint k) { return k == T_SHL_EQ ? T_SHL : k == T_SHR_EQ ? T_SHR : k & 0x7f; }
 
 // The innermost node whose last token is p, or NONE.
-static uint innermost(const Ctx *c, uint p) {
+static uint innermost(constant Ctx *c, uint p) {
     uint r = c->role[p];
     if (c->kind[p] == T_STR) { // adjacent strings form one node, owned by the first
         if (c->kind[p + 1] == T_STR) return NONE;
@@ -368,9 +367,9 @@ static uint innermost(const Ctx *c, uint p) {
 // row, or SYM_STR + token, or NONE) plus cval.
 enum { C_NONE, C_NUM, C_ADDR, C_PLACE }; // C_PLACE: an lvalue at a known address
 #define SYM_STR 0x80000000u
-inline bool is_num(const Ctx *c, uint t) { return c->cst[t] == C_NUM; }
+inline bool is_num(constant Ctx *c, uint t) { return c->cst[t] == C_NUM; }
 
-inline uint strip_groups(const Ctx *c, uint t) {
+inline uint strip_groups(constant Ctx *c, uint t) {
     while (t != NONE && c->role[t] == N_GROUP) t = c->rc[t];
     return t;
 }
@@ -387,20 +386,20 @@ static uint common_type(uint a, uint b) {
 }
 
 // Bit-field of the member that node t names: start | width << 8, or 0.
-static uint bits_of(const Ctx *c, uint t) {
+static uint bits_of(constant Ctx *c, uint t) {
     t = strip_groups(c, t);
     return (c->role[t] == N_DOT || c->role[t] == N_ARROW) && c->use[t + 1] != NONE ? c->dcl_bits[c->use[t + 1]] : 0;
 }
 
 // Structs of 1, 2, 4 or 8 bytes travel in registers, others by address.
-static bool by_address(const Ctx *c, uint ty) {
+static bool by_address(constant Ctx *c, uint ty) {
     if (!is_struct(c, ty)) return false;
     uint n = size_of(c, ty);
     return n > 8 || (n & (n - 1));
 }
 
 // The type of node t once used as a value: arrays and functions become pointers.
-static uint value_type(const Ctx *c, uint t) {
+static uint value_type(constant Ctx *c, uint t) {
     if (c->ty[t] == TY_UINT || c->ty[t] == TY_ULONG) { // narrow unsigned bit-fields promote to int
         uint bits = bits_of(c, t);
         if (bits && bits >> 8 < 32 && c->ld[strip_groups(c, t)]) return TY_INT;

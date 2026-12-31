@@ -207,6 +207,8 @@ fn syntax(p: &mut Pipe) -> Result<()> {
     p.compact(TOK, FUNC, "t2", "t1", "func_tok")?;
     checkpoint(p, false)?;
     p.pass(FUNC, "statements", 0)?;
+    checkpoint(p, false)?;
+    p.pass(TOK, "gotos", 0)?;
     checkpoint(p, false)
 }
 
@@ -243,7 +245,7 @@ fn resolve_types(p: &mut Pipe) -> Result<()> {
     checkpoint(p, false)
 }
 
-/// Rounds allowed for sizes that depend on other sizes. Must match kernels/expr.cl.
+/// Rounds allowed for sizes that depend on other sizes. Must match kernels/sizes.cl.
 const ROUNDS: u32 = 24;
 
 fn expressions(p: &mut Pipe) -> Result<()> {
@@ -251,6 +253,7 @@ fn expressions(p: &mut Pipe) -> Result<()> {
     p.scan(TOK, TMP, "t0", "tern")?;
     p.pass(TOK, "ex_keys", 0)?;
     p.pass(TOK, "ex_closers", 0)?;
+    p.pass(TOK, "numbers", 0)?;
     checkpoint(p, false)?;
     tree(p, TOK, 1)?;
     p.pass(TOK, "ex_tree", 0)?;
@@ -262,8 +265,9 @@ fn expressions(p: &mut Pipe) -> Result<()> {
     p.pass(REC, "rec_init", 0)?;
     for round in 1..=ROUNDS { p.pass(REC, "resolve", round)?; }
     checkpoint(p, false)?;
-    p.pass(TOK, "init_place", 0)?;
     p.pass(EXPR, "ex_types", 0)?;
+    p.pass(TOK, "init_place", 0)?;
+    p.pass(EXPR, "ex_context", 0)?;
     p.pass(EXPR, "init_check", 0)?;
     checkpoint(p, false)
 }

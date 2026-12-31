@@ -66,6 +66,7 @@ extern "C" {
     pub fn zeEventPoolDestroy(pool: Handle) -> u32;
     pub fn zeEventCreate(pool: Handle, desc: *const EventDesc, out: *mut Handle) -> u32;
     pub fn zeEventDestroy(event: Handle) -> u32;
+    pub fn zeEventQueryStatus(event: Handle) -> u32;
     pub fn zeEventQueryKernelTimestamp(event: Handle, out: *mut Timestamps) -> u32;
     pub fn zeMemAllocDevice(ctx: Handle, desc: *const DeviceMemDesc, size: usize, align: usize, dev: Handle, out: *mut Handle) -> u32;
     pub fn zeMemAllocHost(ctx: Handle, desc: *const HostMemDesc, size: usize, align: usize, out: *mut Handle) -> u32;

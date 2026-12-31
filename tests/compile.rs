@@ -79,6 +79,12 @@ fn errors_name_the_first_problem_in_each_file() {
         ("struct s {int a;} x; struct t {int a;} y; int main(){x = y;}", "1:56: error: cannot convert to the type needed before '='"),
         ("struct s {unsigned a : 33;}; int main(){return 0;}", "1:20: error: invalid size before 'a'"),
         ("struct s {int a : 3;} x; int *p = &x.a; int main(){return 0;}", "1:35: error: '&' needs something it can assign to"),
+        ("int main(){goto a; return 1;}", "1:17: error: label 'a' is not defined"),
+        ("int main(){a: ; a: return 1;}", "1:17: error: redefinition of 'a'"),
+        ("int main(){int n = 1; switch (n) {case n: return 1;}}", "1:40: error: 'n' starts a value that is not constant"),
+        ("int main(){return 1.5e;}", "1:19: error: invalid numeric constant '1.5e'"),
+        ("int main(){return 1.5 % 2;}", "1:23: error: invalid operands for '%'"),
+        ("int main(){case 1: return 1;}", "1:12: error: 'case' is not inside a loop or switch"),
         ("int g(void); int main(){return g();}", "1:32: error: undefined symbol 'g'"),
     ] {
         assert_eq!(c.compile(&[src("t.c", text)]).unwrap(), Outcome::Errors(format!("t.c:{want}\n")), "{text}");
@@ -86,6 +92,23 @@ fn errors_name_the_first_problem_in_each_file() {
     for text in ["int a(){return 1;}", ""] {
         assert_eq!(c.compile(&[src("t.c", text)]).unwrap(), Outcome::Errors("error: undefined symbol 'main'\n".into()));
     }
+}
+
+#[test]
+fn variadic_functions_find_their_arguments() {
+    // <stdarg.h> needs the preprocessor, so this spells out what its macros do.
+    let text = r#"
+        int vsprintf(char *, const char *, char *); int sprintf(char *, const char *, ...); int strcmp(const char *, const char *);
+        static double sum(int n, ...) { char *ap = (char *)&n + 8; double s = 0;
+            while (n--) { s += *(double *)ap; ap += 8; s += *(int *)ap; ap += 8; } return s; }
+        static void format(char *to, const char *f, ...) { vsprintf(to, f, (char *)&f + 8); }
+        int main(void) {
+            char text[64];
+            if (sum(3, 1.5, 2, 2.5, 3, 0.25f, 4) != 13.25) return 1;
+            format(text, "%d %.2f %s %lld", 7, 0.5, "x", 1ll << 40);
+            return strcmp(text, "7 0.50 x 1099511627776") ? 2 : 42;
+        }"#;
+    assert_eq!(run("variadic", &exe(&Compiler::new().unwrap(), &[src("v.c", text)])), 42);
 }
 
 #[test]
