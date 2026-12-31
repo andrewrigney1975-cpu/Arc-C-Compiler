@@ -1,8 +1,10 @@
 """CPU reference model of the arccc lexer (docs/DESIGN.md, section 5).
 
-Usage: python lex.py [C files...]
+Usage: python lex.py [--gpu path/to/arccc.exe] [C files...]
 Compares token starts and kinds with Clang's raw tokens for a built-in file of
 awkward cases plus any files given. Set ARCCC_CLANG if Clang is elsewhere.
+With --gpu, also compares the GPU lexer with this model. Line splices are removed
+first, because the GPU lexer does not handle them until milestone 2.
 C++'s `::` is reported as a difference, because C99 lexes it as two tokens.
 """
 import os,sys,re,subprocess,tempfile
@@ -83,17 +85,28 @@ def ref(path,src):
         while src[o:o+2]=='\\\n': o+=2
         out.append((o,k))
     return out
+def gpu(exe,path):
+    kinds={1:"id",2:"num",3:"str",4:"chr"}
+    r=subprocess.run([exe,"--tokens",path],capture_output=True,text=True,check=True)
+    rows=[tuple(map(int,l.split())) for l in r.stdout.splitlines()]
+    return [(p,kinds.get(k,"p")) for k,p,_ in rows if k!=5]  # 5 is a stray character
 if __name__=="__main__":
+    args=sys.argv[1:]; exe=None
+    if args[:1]==["--gpu"]: exe=os.path.abspath(args[1]); args=args[2:]
     nasty='a+++++b; x/**/y//z\\\nstill\n"a\\"/*"\'"\' 1.5e+3+.5 a.b1.2 ..5 ...5 1...5 0x1p-3-1 e+1 L"w" L\'c\' x->y>>=2<<=3 %:%: <:a:> a/ *p /=/ //\n/***/ q /* * / **/ r "s//" i\\\nd\n'
     tot=bad=0
     with tempfile.TemporaryDirectory() as d:
         cur=os.path.join(d,"cur.c")
-        for p in [None]+sys.argv[1:]:
+        for p in [None]+args:
             s=nasty if p is None else open(p,"rb").read().decode("latin1").replace("\r\n","\n")
             open(cur,"wb").write(s.encode("latin1"))
             g,r=lex(s),ref(cur,s); tot+=len(r)
             if not r: sys.exit("Clang produced no tokens")
             diff=sorted(set(g)^set(r)); bad+=bool(diff)
             print(os.path.basename(p or "(built-in)"),"tokens",len(r),"MATCH" if g==r else f"DIFF {len(diff)} e.g. {[(o,k,s[max(0,o-15):o+15]) for o,k in diff[:4]]}")
+            if exe:
+                u=s.replace("\\\n",""); open(cur,"wb").write(u.encode("latin1"))
+                m,g=lex(u),gpu(exe,cur); diff=sorted(set(g)^set(m)); bad+=g!=m
+                print("    GPU against model:",len(m),"MATCH" if g==m else f"DIFF {len(diff)} e.g. {[(o,k,u[max(0,o-15):o+15]) for o,k in diff[:4]]}")
     print("total tokens",tot,"files differing",bad)
     sys.exit(bad>0)

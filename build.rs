@@ -3,6 +3,8 @@
 //! rejects the native one.
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
+include!("lexgen.rs");
+
 fn find_ocloc() -> PathBuf {
     if let Some(p) = env::var_os("ARCCC_OCLOC") {
         return p.into();
@@ -24,10 +26,20 @@ fn by_ext(dir: &Path, ext: &str) -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-changed=lexgen.rs");
     println!("cargo:rerun-if-env-changed=ARCCC_OCLOC");
     println!("cargo:rerun-if-env-changed=ONEAPI_ROOT");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let ocloc = find_ocloc();
+    // Build from a copy next to the generated header, so includes need no quoting.
+    let work = out.join("kernels");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).unwrap();
+    for e in fs::read_dir("kernels").unwrap() {
+        let p = e.unwrap().path();
+        fs::copy(&p, work.join(p.file_name().unwrap())).unwrap();
+    }
+    fs::write(work.join("lex_tables.h"), lex_tables()).unwrap();
     let mut files: Vec<_> = fs::read_dir("kernels")
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -41,8 +53,9 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let r = Command::new(&ocloc)
-            .args(["compile", "-device", "dg2-g10", "-options", "-cl-std=CL3.0 -I kernels -Werror", "-file"])
-            .arg(&f)
+            .args(["compile", "-device", "dg2-g10", "-options", "-cl-std=CL3.0 -I . -Werror", "-file"])
+            .arg(f.file_name().unwrap())
+            .current_dir(&work)
             .arg("-out_dir")
             .arg(&dir)
             .output()

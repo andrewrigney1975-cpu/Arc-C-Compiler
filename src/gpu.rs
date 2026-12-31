@@ -150,6 +150,23 @@ impl Gpu {
         Ok(b)
     }
 
+    /// Byte buffers are padded to a whole number of u32s.
+    pub fn alloc_bytes(&self, len: usize) -> Result<Buffer> { self.alloc(len.div_ceil(4)) }
+
+    pub fn upload_bytes(&self, data: &[u8]) -> Result<Buffer> {
+        let words: Vec<u32> = data
+            .chunks(4)
+            .map(|c| c.iter().rev().fold(0, |w, b| w << 8 | *b as u32))
+            .collect();
+        self.upload(&words)
+    }
+
+    pub fn read_bytes(&self, src: &Buffer, len: usize) -> Result<Vec<u8>> {
+        let mut out: Vec<u8> = self.read(src, len.div_ceil(4))?.iter().flat_map(|w| w.to_le_bytes()).collect();
+        out.truncate(len);
+        Ok(out)
+    }
+
     pub fn recorder(&self) -> Result<Recorder> {
         let desc = ListDesc { stype: LIST_DESC, next: ptr::null(), ordinal: 0, flags: 0 };
         let mut list = ptr::null_mut();

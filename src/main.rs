@@ -1,17 +1,55 @@
-use arccc::{gpu::*, prims::*};
+use arccc::{compile::*, gpu::{Error, Gpu, Result, State, StatusBlock}, prims::*};
 use std::time::Instant;
 
+const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe]
+       arccc --tokens FILE.c...   print the token table
+       arccc bench                time the GPU primitives";
+
 fn main() {
-    let r = match std::env::args().nth(1).as_deref() {
-        Some("bench") => bench(),
-        _ => {
-            eprintln!("arccc: compilation is not implemented yet (milestone 0)\nusage: arccc bench");
-            std::process::exit(2);
+    std::process::exit(match run(std::env::args().skip(1).collect()) {
+        Ok(code) => code,
+        Err(e) => { eprintln!("arccc: {e}"); 1 }
+    });
+}
+
+fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Error>> {
+    if args.first().is_some_and(|a| a == "bench") {
+        bench()?;
+        return Ok(0);
+    }
+    let dump = args.first().is_some_and(|a| a == "--tokens");
+    if dump { args.remove(0); }
+    let mut out = None;
+    let mut files = vec![];
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file name")?),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}").into()),
+            _ => files.push(a),
         }
-    };
-    if let Err(e) = r {
-        eprintln!("arccc: {e}");
-        std::process::exit(1);
+    }
+    if files.is_empty() { return Err(format!("no input files\n{USAGE}").into()); }
+    let sources = files.into_iter()
+        .map(|name| std::fs::read(&name).map(|bytes| Source { bytes, name: name.clone() }).map_err(|e| format!("{name}: {e}")))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let total: usize = sources.iter().map(|s| s.bytes.len() + 2).sum();
+    if total > MAX_SOURCE { return Err(format!("input is {total} bytes; the limit is {MAX_SOURCE}").into()); }
+
+    let compiler = Compiler::new()?;
+    if dump {
+        let mut text = String::new();
+        for t in compiler.tokens(&sources)? { text += &format!("{} {} {}\n", t.kind, t.pos, t.len); }
+        print!("{text}");
+        return Ok(0);
+    }
+    match compiler.compile(&sources)? {
+        Outcome::Executable(bytes) => {
+            let path = out.map(Into::into).unwrap_or_else(|| std::path::Path::new(&sources[0].name).with_extension("exe"));
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(0)
+        }
+        Outcome::Errors(text) => { eprint!("{text}"); Ok(1) }
     }
 }
 
