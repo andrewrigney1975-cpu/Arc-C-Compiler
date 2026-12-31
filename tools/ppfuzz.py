@@ -58,7 +58,7 @@ class Gen:
         if d <= 0 or r.random() < .2:
             return r.choice([s.number(), s.number(), f"defined {r.choice(s.NAMES)}", f"defined({r.choice(s.NAMES)})", r.choice(s.NAMES), r.choice(["'a'", "'\\n'", "'\\377'", "'\\x41'", "'ab'", "L'z'"]), "__LINE__"])
         k = r.randrange(12); e = lambda: s.cond(d - 1)
-        if k == 0: return f"{e()} {r.choice(['<<', '>>'])} ({e()} & 63)" # C does not define longer shifts
+        if k == 0: return f"{e()} {r.choice(['<<', '>>'])} (({e()}) & 63)" # C does not define longer shifts
         if k < 8: return f"{e()} {r.choice(['+', '-', '*', '/', '%', '<', '>', '<=', '>=', '==', '!=', '&', '|', '^', '&&', '||'])} {e()}"
         if k == 8: return f"({e()})"
         if k == 9: return f"{r.choice('-+~!')} {e()}"

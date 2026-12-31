@@ -233,6 +233,24 @@ ONCE(pools) {
     }
 }
 
+// Asks for every header named directly, also in parts that may be skipped, so
+// that the slow walk seldom has to start again. A header nobody finds is only
+// an error once the walk reaches it.
+PASS(inc_scan, S_DIR) {
+    if (c->dir_kind[i] != PD_INCLUDE || c->dir_body[i] >= c->dir_end[i]) return;
+    uint body = c->dir_body[i], first = c->lkind[body], pos = c->lpos[body] + 1, len = 0, style = '"';
+    if (first == T_STR && c->llen[body] > 1 && c->src[pos - 1] == '"' && c->src[pos + c->llen[body] - 2] == '"') len = c->llen[body] - 2;
+    else if (first == '<') {
+        style = '<';
+        while (len < 1024 && c->src[pos + len] != '>' && c->src[pos + len] != '\n') len++;
+        if (c->src[pos + len] != '>') return;
+    } else return; // a macro, which only the walk can expand
+    uint f = file_of(c->file_off, COUNT(c->st, S_FILE), pos);
+    if (find_include(c, f, style, pos, len) != NONE) return;
+    uint r = reserve(c, S_REQ, 1);
+    if (fits_table(c, S_REQ, r, 1)) { c->req_from[r] = f; c->req_kind[r] = style; c->req_pos[r] = pos; c->req_len[r] = len; }
+}
+
 // Asks the host for headers. Errors do not count until all of them are here.
 ONCE(need_files) { if (COUNT(c->st, S_REQ)) c->st[ST_STATE] = STATE_NEED_FILES; }
 

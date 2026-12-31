@@ -498,3 +498,15 @@ static void expand_step(constant Ctx *c, Ex *e) {
     if (!r.head) { e->space = space; return; }
     push(c, e, dir + 1, IS_LIST, r.head, 0, 1, space, c->pool[v + IV_PLACE]);
 }
+
+// The host's answer about a header that `file` names, or NONE if it was not asked yet.
+inline uint find_include(constant Ctx *c, uint file, uint style, uint pos, uint len) {
+    uint k = c->inc_first[file], last = k + c->inc_count[file];
+    for (; k < last; k++) {
+        if (c->inc_kind[k] != style || c->inc_len[k] != len) continue;
+        uint n = 0;
+        while (n < len && c->names[c->inc_name[k] + n] == c->src[pos + n]) n++;
+        if (n == len) return k;
+    }
+    return NONE;
+}

@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2027-01-01. Milestones 0 to 7 are done; milestone 8 is next.
+Status: draft 2, 2027-01-01. Milestones 0 to 8 are done.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -275,7 +275,8 @@ directives and a parallel expansion of the text. The kernels are `pp.cl`, `walk.
 
 **P1. Directives (parallel over all files).** Each file is lexed once, however often it is included. Lines that start
 with `#` become `DIR` rows, and each is parsed on its own: its kind, macro name, parameters, and body. Errors are only
-noted, because the line may be skipped. A nearest-smaller-value search links each branch of an `#if` group to the next.
+noted, because the line may be skipped. Every header named directly is requested here, before the walk, even if the line
+turns out to be skipped, so the walk seldom has to run twice. Beyond 16 MiB of headers, only those the walk needs are loaded. A nearest-smaller-value search links each branch of an `#if` group to the next.
 
 **P2. Walk (sequential per translation unit, parallel across them).** One work-item goes through the directives in
 order and never looks at ordinary text. It evaluates `#if`, follows `#include`, and jumps over false groups. It
@@ -309,7 +310,9 @@ the C standard leaves open, and needs no rounds for ordinary nesting.
 - One macro argument may have 200,000 tokens. A macro has at most 127 parameters.
 - Uses nested in arguments are first expanded separately and then again as part of the outer one. That is wasted work
   for deep nesting: 300 levels are refused as too long. Matching parentheses before P4 would avoid it.
-- The walk takes nearly all the time on header-heavy input, and starts again each time headers are missing.
+- The walk takes nearly all the time on header-heavy input: 2 to 3 us for a definition or `#ifdef`, and up to 40 us for a
+  condition with several macros. Ordinary conditions are expanded without the pool (`expand_short`); others use the P4 algorithm.
+- After `defined`, a name is not expanded, even inside a macro argument. Clang does expand it there.
 
 ## 7. Parser
 
@@ -425,6 +428,8 @@ correctly, but declare things with language extensions that the parser does not 
 - **Generated programs:** random valid programs within the subset, compared with Clang.
 - **Preprocessor:** `tools/ppfuzz.py` compares random macros and conditions with `clang -E`, and `tools/headers.py` does so
   for the installed Windows headers. `tools/models/pp.c` runs the whole preprocessor on the CPU, in both row orders.
+- **Conditions and size:** `tools/condfuzz.py` compares which `#if` branches are taken. `tools/scale.py` compiles thousands of
+  random programs as one file and compares the output.
 - **Replay:** `ARCCC_DUMP=pass=file` saves every table just before a pass, and `tools/models/replay.c` runs that pass on the
   CPU, where a wrong index traps and an order dependence shows. This separates our bugs from the GPU compiler's.
 - **Lost device:** run once with `--time`, which names the pass that did not finish. Never bisect by rerunning: a script
@@ -454,10 +459,10 @@ including writing a PE file from the GPU.
 
 | Risk | Response |
 |---|---|
-| Preprocessor directive walk too slow | `windows.h` takes 0.34 s per walk. Load headers with fewer restarts, and shorten memory waits, in M8 |
+| Preprocessor directive walk too slow | `windows.h` takes 0.24 s, once. Going faster needs fewer memory waits per directive |
 | Hundreds of small passes dominate small inputs | Merge passes; share sizing kernels; batch files |
 | Windows resets the GPU during a long submission | A 5.7 s submission of 47 ms passes survived **[tested]**. Keep each pass short |
-| Sorting slows down at large sizes | 64 M items sort at about a fifth of the 1 M rate. Investigate by M8, or sooner if name interning suffers |
+| Sorting slows down at large sizes | 64 M items sort at about a fifth of the 1 M rate. It has not mattered so far: 64 MiB of source compiles in 0.26 s of GPU time |
 | Driver bugs in large kernels | Keep kernels small; compare with the CPU models |
 
 ## 13. Evidence
@@ -477,11 +482,23 @@ including writing a PE file from the GPU.
 | M7 matches Clang | 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens are the same |
 | M7 matches Clang on odd input | Random macros, conditions, and redefinitions | All programs that Clang accepts match |
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
+| M8 compiles 64 MiB in one submission | 2,364 different random programs in one file of 66,883,509 bytes | Same output as Clang; 257 ms of GPU time, longest pass 26 ms, 0.84 s in all. Clang `-O0` took 28.5 s |
+| M8 loads headers quickly | `windows.h`, 276,862 tokens | 251 ms of GPU time for the last attempt, after 13 attempts of 1 to 6 ms. In M7 about a dozen attempts each repeated the walk, at up to 352 ms |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |
 | Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |
 | `printf` can be imported | Looked up DLL exports | Present in `msvcrt.dll`, absent from `ucrtbase.dll` |
+
+Whole compiler, single runs. The input repeats one small function with a macro call, so real code will differ. "In all"
+includes starting the process, and setting up the GPU takes most of it for small files:
+
+| Source | GPU time | In all | Clang `-O0`, in all |
+|---|---|---|---|
+| 1 KiB | 3.7 ms | 0.09 s | 0.13 s |
+| 1 MiB | 7.2 ms | 0.10 s | 0.24 s |
+| 8 MiB | 30 ms | 0.19 s | 0.85 s |
+| 64 MiB | 225 ms | 0.77 s | not measured |
 
 Primitive speed, best of 8 runs including submission (`arccc bench`):
 

@@ -157,15 +157,94 @@ static void reduce(Value *v, uint *nv, uint k) {
     v[*nv - 1] = r;
 }
 
+// An expanded condition: a list in `pool`, or `n` tokens in `row` if n is not 0.
+// Either way, position 0 is the end.
+#define SHORT_TOKENS 64
+typedef struct { uint n, row[SHORT_TOKENS]; } Short;
+inline uint token_at(constant Ctx *c, const Short *s, uint x) { return s->n ? s->row[x - 1] : c->pool[x] & REF; }
+inline uint after(constant Ctx *c, const Short *s, uint x) { return s->n ? (x < s->n ? x + 1 : 0) : c->pool[x + 1]; }
+
+// Expands an ordinary condition without touching memory, which is many times
+// faster than the general expander. Returns false, and leaves the condition to
+// that one, whenever the result might depend on anything subtle: # and ##,
+// variable arguments, a macro inside itself, or a call that starts in one
+// macro and ends in another.
+#define SHORT_FRAMES 12
+#define SHORT_ARGS 16
+#define SHORT_STEPS 512
+static bool expand_short(constant Ctx *c, uint unit, uint at, uint end, Short *out, uint *steps) {
+    uint f_at[SHORT_FRAMES], f_end[SHORT_FRAMES], f_dir[SHORT_FRAMES], f_args[SHORT_FRAMES], a_at[SHORT_ARGS], a_end[SHORT_ARGS];
+    uint top = 0, args = 0, base = 0, dir = NONE, step = 0; // the current frame, whose arguments start at `base`
+    bool good = true, done = false;
+    out->n = 0;
+    for (; step < SHORT_STEPS && good && !done; step++) {
+        if (at == end) {
+            if (top == 0) { done = true; break; }
+            if (dir != NONE) args = base; // arguments of a finished macro
+            top--;
+            at = f_at[top]; end = f_end[top]; dir = f_dir[top]; base = f_args[top];
+            continue;
+        }
+        uint t = at++, k = c->lkind[t], name = c->lval[t], par = dir == NONE ? NO_PARAM : c->lpar[t], d = NONE, flags = 0;
+        uint from, to, into = NONE, first = args;
+        if (k == '#' || k == T_HASHHASH || out->n >= SHORT_TOKENS - 3) { good = false; break; }
+        if (par != NO_PARAM) { from = a_at[base + par]; to = a_end[base + par]; }
+        else {
+            if (name != NONE) d = macro_of(c, unit, name, ANY_TIME);
+            if (d != NONE) flags = c->dir_flags[d];
+            if (flags >> 4 == MAGIC_DEFINED) { // copy the operand as it is
+                out->row[out->n++] = t;
+                if (at < end && c->lkind[at] == '(') out->row[out->n++] = at++;
+                if (at == end || (dir != NONE && c->lpar[at] != NO_PARAM)) { good = false; break; }
+                out->row[out->n++] = at++;
+                continue;
+            }
+            if (d == NONE) { out->row[out->n++] = t; continue; }
+            if (flags >> 4 || flags & (MF_PASTE | MF_VARIADIC) || d == dir) good = false;
+            for (uint i = 0; i < top; i++) if (f_dir[i] == d) good = false;
+            if (flags & MF_FUNC && good) {
+                if (at == end) { good = false; break; } // the ( may follow in another macro
+                if (c->lkind[at] != '(') { out->row[out->n++] = t; continue; }
+                uint depth = 0, n = 0, begin = ++at, params = c->dir_par[d];
+                bool closed = false;
+                for (; at < end && good && !closed && step < SHORT_STEPS; at++, step++) {
+                    uint q = c->lkind[at];
+                    if (dir != NONE && c->lpar[at] != NO_PARAM) good = false; // may contain commas
+                    if (q == '(') depth++;
+                    closed = q == ')' && depth == 0;
+                    if (closed || (q == ',' && depth == 0)) {
+                        if (args + n >= SHORT_ARGS) { good = false; break; }
+                        a_at[args + n] = begin;
+                        a_end[args + n++] = at;
+                        begin = at + 1;
+                    } else if (q == ')') depth--;
+                }
+                bool blank = params == 0 && n == 1 && a_at[args] == a_end[args];
+                if (!closed || (n != params && !blank)) good = false;
+                args += n;
+            }
+            from = c->dir_body[d];
+            to = c->dir_end[d];
+            into = d;
+        }
+        if (!good || top == SHORT_FRAMES) { good = false; break; }
+        f_at[top] = at; f_end[top] = end; f_dir[top] = dir; f_args[top] = base;
+        top++;
+        at = from; end = to; dir = into; base = first;
+    }
+    *steps += step;
+    return good && done && out->n;
+}
+
 // Evaluates an expanded condition. Returns 0 or an error, with its token in *etok.
-static uint evaluate(constant Ctx *c, uint unit, uint x, bool *result, uint *etok) {
+static uint evaluate(constant Ctx *c, uint unit, const Short *s, uint x, bool *result, uint *etok) {
     Value v[NEST];
     uint op[NEST], nv = 0, no = 0;
     bool operand = true; // one is expected next
     while (x) {
-        uint t = c->pool[x] & REF, k = c->lkind[t];
+        uint t = token_at(c, s, x), k = c->lkind[t];
         *etok = t;
-        x = c->pool[x + 1];
+        x = after(c, s, x);
         if (nv >= NEST - 1 || no >= NEST - 1) return E_CONDITION;
         if (operand) {
             Value a = {0, false, false};
@@ -174,15 +253,15 @@ static uint evaluate(constant Ctx *c, uint unit, uint x, bool *result, uint *eto
             else if (c->lval[t] != NONE || k == T_ID) {
                 uint d = c->lval[t] == NONE ? NONE : macro_of(c, unit, c->lval[t], ANY_TIME);
                 if (d != NONE && c->dir_flags[d] >> 4 == MAGIC_DEFINED) {
-                    bool paren = x && c->lkind[c->pool[x] & REF] == '(';
-                    if (paren) x = c->pool[x + 1];
-                    uint name = x ? c->pool[x] & REF : 0;
+                    bool paren = x && c->lkind[token_at(c, s, x)] == '(';
+                    if (paren) x = after(c, s, x);
+                    uint name = x ? token_at(c, s, x) : 0;
                     if (!x || (c->lval[name] == NONE && c->lkind[name] != T_ID)) return E_CONDITION;
                     a.v = c->lval[name] != NONE && macro_of(c, unit, c->lval[name], ANY_TIME) != NONE;
-                    x = c->pool[x + 1];
+                    x = after(c, s, x);
                     if (paren) {
-                        if (!x || c->lkind[c->pool[x] & REF] != ')') return E_CONDITION;
-                        x = c->pool[x + 1];
+                        if (!x || c->lkind[token_at(c, s, x)] != ')') return E_CONDITION;
+                        x = after(c, s, x);
                     }
                 }
             } else {
@@ -358,11 +437,15 @@ PASS(walk, S_TU) {
                 e.time = ANY_TIME;
                 e.base = e.first = body;
                 e.end = end;
+                Short quick; // not cleared, as it does not fit in registers
+                quick.n = 0;
+                if (kind != PD_INCLUDE && expand_short(c, i, body, end, &quick, &lines)) { e.done = 1; e.out.head = 1; }
+                else quick.n = 0;
                 while (!e.done && !e.err && lines + e.work < 2 * LINE_STEPS) { expand_step(c, &e); lines++; }
                 lines += e.work;
                 if (e.err) { err = e.err; etok = e.etok ? e.etok : etok; }
                 else if (!e.done) err = E_MACRO_SIZE;
-                else if (kind != PD_INCLUDE) err = evaluate(c, i, e.out.head, &yes, &etok);
+                else if (kind != PD_INCLUDE) err = evaluate(c, i, &quick, e.out.head, &yes, &etok);
                 else {
                     uint t = e.out.head ? c->pool[e.out.head] & REF : 0;
                     err = E_INCLUDE_NAME;
@@ -391,14 +474,8 @@ PASS(walk, S_TU) {
             if (kind != PD_INCLUDE) {
                 if (!yes) { next = c->dir_next[d]; from = c->dir_tok[next]; state = ARRIVING; }
             } else {
-                uint f = file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), to = NONE, k = c->inc_first[f], last = k + c->inc_count[f];
-                for (; k < last; k++) {
-                    if (c->inc_kind[k] != style || c->inc_len[k] != len) continue;
-                    uint n = 0;
-                    while (n < len && c->names[c->inc_name[k] + n] == c->src[pos + n]) n++;
-                    if (n == len) break;
-                }
-                if (k == last) { // go on without it, to find out what else is missing
+                uint f = file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), to = NONE, k = find_include(c, f, style, pos, len);
+                if (k == NONE) { // go on without it, to find out what else is missing
                     uint r = reserve(c, S_REQ, 1);
                     if (fits_table(c, S_REQ, r, 1)) { c->req_from[r] = f; c->req_kind[r] = style; c->req_pos[r] = pos; c->req_len[r] = len; }
                 } else if ((to = c->inc_to[k]) == NONE || sp >= INCLUDE_DEPTH) {

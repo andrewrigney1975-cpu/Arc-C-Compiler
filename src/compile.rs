@@ -148,12 +148,12 @@ impl Input {
         let (files, bytes, units) = (self.raw_off.len(), self.raw.len(), self.units.len());
         let room = if dump_request().is_some() { 32 } else { 1 }; // a dump is replayed where tables cannot grow
         let chunks = bytes.div_ceil(CHUNK_BYTES);
-        let tokens = bytes / 3 + 64;
+        let tokens = bytes * 3 / 8 + 64; // ordinary code has a token for every 2.7 to 3 bytes
         for (slot, n) in [
             (FILE, files), (RAW, bytes), (SRC, bytes + bytes / 8 + 4096), (RCHUNK, chunks), (CHUNK, chunks + chunks / 8 + 16),
             (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
-            (SEG, tokens / 8 + 64), (POOL, tokens * 4 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 256 * units), (ROUND, 2 + bytes / 200_000), (XROUND, 2),
+            (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 256 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
             (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
@@ -232,11 +232,17 @@ fn pools(p: &mut Pipe, slots: &[u32]) -> Result<()> {
 }
 
 /// Tokens of all files to the tokens of each translation unit (section 6).
-fn preprocess(p: &mut Pipe) -> Result<()> {
+fn preprocess(p: &mut Pipe, scan_ahead: bool) -> Result<()> {
     p.one("lex_done", "ctx 0")?;
     p.pass(LEX, "lex_flags", 0)?;
     p.compact(LEX, DIR, "l1", "l0", "dir_tok")?;
     p.pass(DIR, "dir_parse", 0)?;
+    if scan_ahead {
+        p.pass(DIR, "inc_scan", 0)?;
+        pools(p, &[REQ])?;
+        p.one("need_files", "ctx 0")?;
+        checkpoint(p, false)?;
+    }
     p.scan(DIR, TMP, "d0", "dir_key")?;
     p.pass(DIR, "dir_keys", 0)?;
     tree(p, DIR, 3)?;
@@ -344,13 +350,15 @@ impl Compiler {
             let input = Input::new(&files);
             input.guess(&mut caps);
             let mut requests = vec![];
+            let headers: usize = files.list[FIXED_FILES + files.units..].iter().map(|f| f.bytes.len()).sum();
+            let scan_ahead = headers < SCAN_AHEAD;
             let (_, result) = run_growing(&mut caps, |caps| {
                 if caps[ROUND as usize].max(caps[XROUND as usize]) > MAX_ROUNDS {
                     return Err(Error::Input("a macro expansion or directive sequence is too long".into()));
                 }
                 let mut p = input.pipe(&self.gpu, caps)?;
                 lex(&mut p)?;
-                preprocess(&mut p)?;
+                preprocess(&mut p, scan_ahead)?;
                 more(&mut p)?;
                 p.run_custom("diag_size", "diag_place", "ctx 2")?;
                 p.one("diag_text", "ctx")?;
@@ -372,6 +380,9 @@ impl Compiler {
         }
     }
 }
+
+/// Headers are loaded before they are known to be needed up to this many bytes.
+const SCAN_AHEAD: usize = 16 << 20;
 
 /// Rounds after which the preprocessor gives up.
 const MAX_ROUNDS: u32 = 256;

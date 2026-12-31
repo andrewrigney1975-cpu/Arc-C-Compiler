@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     RUN(S_LEX, lex_flags(c, 0));
     compact(S_LEX, S_DIR, "DIR", c->l1, c->l0, c->dir_tok);
     RUN(S_DIR, dir_parse(c, 0));
+    RUN(S_DIR, inc_scan(c, 0));
     scan(S_DIR, S_TMP, c->d0, c->dir_key);
     RUN(S_DIR, dir_keys(c, 0));
     for (uint level = 1; level <= 6; level++) { // as tree_build in syntax.cl

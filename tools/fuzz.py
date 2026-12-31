@@ -14,12 +14,12 @@ TYPES = ["char", "unsigned char", "short", "unsigned short", "int", "unsigned", 
 
 class Gen:
     def __init__(s, seed):
-        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.structs = []; s.fields = []; s.reals = []; s.real_funcs = []
+        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.in_main = False; s.structs = []; s.fields = []; s.reals = []; s.real_funcs = []
     def const(s):
         v = s.r.choice([s.r.randint(0, 9), s.r.randint(0, 300), s.r.getrandbits(31), s.r.getrandbits(63)])
         return s.r.choice([str(v), hex(v)]) + s.r.choice(["", "u", "ull"])
     # C leaves the order of calls within an expression open, so functions only
-    # read shared variables. main() writes them.
+    # read shared variables and keep no state of their own. main() writes them.
     def element(s, d, vs, write=False):
         """An lvalue inside some array, reached in one of several ways."""
         own = s.arrays[s.shared:] if write else s.arrays
@@ -104,14 +104,14 @@ class Gen:
             if k == 13:
                 s.n += 1; l = f"L{s.n}"
                 out.append(f"if ({s.expr(1, vs)}) goto {l};\n{s.block(max(d - 1, 0), vs, wr, False)}\n{l}: ;"); continue
-            if k == 14 and not s.shared and s.reals:
+            if k == 14 and s.in_main and s.reals:
                 out.append(f"{r.choice(s.reals)} {r.choice(['=', '+=', '-=', '*='])} {s.real(3, vs)};" if r.random() < .8 else f"{r.choice(s.reals)}{r.choice(['++', '--'])};"); continue
             if k == 9 and s.arrays[s.shared:]:
                 out.append(f"{s.element(2, vs, True)} {r.choice(['=', '^=', '+=', '|='])} (unsigned)({s.expr(2, vs)});")
             elif k == 10:
                 s.n += 1; a = f"a{s.n}"
                 t = r.choice(TYPES); s.types[a] = t
-                out.append(f"{'static ' if not s.shared and r.random() < .3 else ''}{t} {a}[8]{s.init() or ' = {0}'};")
+                out.append(f"{'static ' if s.in_main and r.random() < .3 else ''}{t} {a}[8]{s.init() or ' = {0}'};")
                 s.arrays.append(a); out.append(s.block(max(d - 1, 0), vs, wr, loops)); s.arrays.pop()
             elif k == 11 and s.arrays[s.shared:]:
                 s.n += 1; p = f"q{s.n}"; a = r.choice(s.arrays[s.shared:])
@@ -172,7 +172,7 @@ class Gen:
                 text += f"F{i} *pick{i}(int n) {{ F{i} *p = n & 1 ? twin{i} : f{i}; return n > 5 && p == t{i}[0] ? *t{i} : p; }}\n"
                 s.funcs += [(f"{s.r.choice([f't{i}[{k}]', f'(*t{i}[{k}])', f'pick{i}({s.r.randint(0, 9)})', f'(*pick{i}({s.r.randint(0, 9)}))'])}", n) for k in range(2)]
         text += "int main() { unsigned long long h = 7;\n"
-        s.shared = 0; text += s.block(3, s.scalars + ['h'], s.scalars + ['h'], False) + "\n"
+        s.shared = 0; s.in_main = True; text += s.block(3, s.scalars + ['h'], s.scalars + ['h'], False) + "\n"
         for o, k in objects:
             w = s.r.choice(s.structs[k])
             for _ in range(3):
@@ -222,4 +222,4 @@ def main():
         if x != y: print(f"seed {seed}: output differs  {src}", flush=True); bad += 1
         else: [os.remove(p) for p in (src, a, b)]
     print(f"{count - bad} of {count} programs match"); sys.exit(bad > 0)
-main()
+if __name__ == "__main__": main()

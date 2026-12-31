@@ -33,7 +33,7 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 ## Status
 
-Milestones 0 to 7 of 8 are done. What works:
+All eight planned milestones are done. What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
@@ -59,10 +59,10 @@ All measured on an Arc A770 16 GB. "Matches" means compared with Clang.
 |---|---|
 | Random C programs, compiled and run | 3,000 of 3,000 print the same output |
 | Preprocessor on 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens match |
-| 23.5 MB of source, 200,000 functions | 83 ms of GPU time |
+| 66.9 MB of source: 2,364 random programs in one file | Same output; 257 ms of GPU time, 0.84 s in all (Clang `-O0`: 28.5 s) |
 
-GPU time leaves out starting up, copying data, and any first attempts with tables that were too small. Small files
-gain nothing from a GPU, and a CPU compiler is the better choice for them.
+GPU time leaves out starting up and copying data. Small files gain little: starting up takes most of the time, about
+0.1 s. arccc accepts up to 64 MiB of source and headers at once.
 
 ## Requirements
 

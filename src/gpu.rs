@@ -401,6 +401,7 @@ impl StatusBlock {
 
 /// Runs `attempt` until it stops asking for memory. `caps[slot]` is grown from
 /// the GPU's own numbers, so the host needs no knowledge of what a slot holds.
+/// Set ARCCC_GROW to see which slots (numbered as in tables.txt) cause retries.
 pub fn run_growing<T>(caps: &mut [u32; SLOTS], mut attempt: impl FnMut(&[u32; SLOTS]) -> Result<(Status, T)>) -> Result<(Status, T)> {
     loop {
         let (st, out) = attempt(caps)?;
@@ -408,8 +409,8 @@ pub fn run_growing<T>(caps: &mut [u32; SLOTS], mut attempt: impl FnMut(&[u32; SL
             State::Ok | State::NeedFiles => return Ok((st, out)),
             State::NeedMemory => {
                 let mut grew = false;
-                for (c, n) in caps.iter_mut().zip(&st.need) {
-                    if n > c { *c = *n; grew = true; }
+                for (i, (c, n)) in caps.iter_mut().zip(&st.need).enumerate() {
+                    if n > c { if std::env::var_os("ARCCC_GROW").is_some() { eprintln!("grow slot {i}: {c} -> {n}"); } *c = *n; grew = true; }
                 }
                 if !grew { return Err(Error::Pipeline(st)); }
             }
