@@ -3,6 +3,8 @@ name = "arccc"
 version = "0.1.0"
 edition = "2021"
 description = "A C compiler that runs on the GPU"
+license = "MIT"
+repository = "https://github.com/andrewrigney1975-cpu/Arc-C-Compiler"
 
 # Tests compare against CPU references on tens of millions of items.
 [profile.test]

@@ -1,0 +1,122 @@
+# arccc
+
+A C99 compiler that runs on the GPU. Every stage, from reading characters to writing the `.exe`, is an OpenCL C
+kernel running on an Intel Arc A770. The programs it produces are ordinary Windows x86-64 executables that run on
+the CPU.
+
+The host program, written in Rust, only loads files, submits work, and saves the result. It knows nothing about C.
+
+This is an experiment in how far a whole compiler can be made data-parallel. It is not a replacement for Clang or
+MSVC.
+
+## Example
+
+```c
+#include <stdio.h>
+#define SQUARE(x) ((x) * (x))
+
+int main(void) {
+    for (int i = 1; i <= 3; i++) printf("%d squared is %d\n", i, SQUARE(i));
+    return 0;
+}
+```
+
+```
+> arccc hello.c -o hello.exe
+> hello.exe
+1 squared is 1
+2 squared is 4
+3 squared is 9
+```
+
+The result is a 2,560-byte executable. No assembler or linker is involved.
+
+## Status
+
+Milestones 0 to 7 of 8 are done. What works:
+
+- The full preprocessor
+- Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
+- All control flow, including `switch` and `goto`
+- Variadic functions, initialisers, and compound literals
+- Programs made of several files, compiled and linked in one step
+- arccc's own C99 library headers, built into the compiler. The functions come from `msvcrt.dll` and `ucrtbase.dll`
+
+What does not:
+
+- Optimisation of the generated code, and debug information
+- Object files and libraries. All sources are compiled together
+- C11 and later, and Microsoft or GNU extensions. Microsoft's own headers preprocess correctly but do not compile
+- `#pragma pack`, which is reported as an error
+- `<complex.h>`, `<fenv.h>`, and `<tgmath.h>`
+- Reporting more than the first error in each source file
+
+## Results
+
+All measured on an Arc A770 16 GB. "Matches" means compared with Clang.
+
+| Test | Result |
+|---|---|
+| Random C programs, compiled and run | 3,000 of 3,000 print the same output (last long run, before the preprocessor was added) |
+| Preprocessor on 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens match |
+| 23.5 MB of source, 200,000 functions | 83 ms of GPU time |
+
+GPU time leaves out starting up, copying data, and any first attempts with tables that were too small. Small files
+gain nothing from a GPU, and a CPU compiler is the better choice for them.
+
+## Requirements
+
+- Windows 11 on x86-64
+- An Intel Arc A770. Other GPUs are untested, and the kernels are built for this one (`dg2-g10`)
+- A current Intel graphics driver, which includes the Level Zero loader
+- To build: a recent stable Rust with the MSVC toolchain, and `ocloc` from Intel oneAPI. Developed with Rust 1.99 and oneAPI 2025.1
+- To run the tests: also Python 3 and the Clang that comes with Intel's oneAPI C++ compiler
+
+## Building
+
+```
+cargo build --release
+```
+
+This writes `target\release\arccc.exe`. The build looks for `ocloc` in the default oneAPI folder. Set `ARCCC_OCLOC`
+to use another one.
+
+## Usage
+
+```
+arccc FILE.c... [-o OUT.exe] [-I DIR]... [-D NAME[=VALUE]]... [-nostdinc] [--time]
+arccc -E FILE.c... [-o OUT]    print the preprocessed tokens
+arccc --tokens FILE.c...       print the token table
+arccc bench                    time the GPU primitives
+```
+
+`--time` prints the GPU time of every pass.
+
+## How it works
+
+There are no trees in memory and no recursion. Tokens, declarations, and macro definitions are rows in flat tables,
+and the compiler is a fixed list of several hundred short passes over them.
+
+1. **Lexer:** each byte is a function from one state to the next. Composing those functions in parallel gives the state everywhere.
+2. **Preprocessor:** one work-item per source file walks the directives. Each macro use is then expanded by its own work-item.
+3. **Parser:** operator priorities become numbers, and each token finds its parent with a nearest-smaller-value search.
+4. **Code generation:** each token's code is measured, a prefix sum turns lengths into addresses, and all code is written at once.
+
+[docs/DESIGN.md](docs/DESIGN.md) describes the design, its limits, and the evidence behind it.
+
+## Testing
+
+```
+sh tools/check.sh
+```
+
+This runs the unit tests, then compares random programs, random macros, and the installed Windows headers with
+Clang. Set `ARCCC_CLANG` to choose the Clang.
+
+**Take care when changing kernels.** A kernel that does not finish makes Windows reset the graphics driver. Several
+resets in a row may freeze the whole computer, so save your work and do not rerun a kernel that hangs.
+`tools/models/` can run kernels on the CPU instead; see the testing section of the design document.
+
+## Licence
+
+[MIT](LICENSE)
