@@ -12,7 +12,7 @@ TYPES = ["char", "unsigned char", "short", "unsigned short", "int", "unsigned", 
 
 class Gen:
     def __init__(s, seed):
-        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0
+        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.structs = []; s.fields = []
     def const(s):
         v = s.r.choice([s.r.randint(0, 9), s.r.randint(0, 300), s.r.getrandbits(31), s.r.getrandbits(63)])
         return s.r.choice([str(v), hex(v)]) + s.r.choice(["", "u", "ull"])
@@ -23,6 +23,22 @@ class Gen:
         own = s.arrays[s.shared:] if write else s.arrays
         a, i = s.r.choice(own), f"(({s.expr(d - 1, vs)}) & 7)"
         return s.r.choice([f"{a}[{i}]", f"{a}[{i}]", f"*({a} + {i})", f"{i}[{a}]", f"(&{a}[7])[-(int){i}]", f"*&{a}[{i}]"])
+    # Structs: each is (tag, members), a member is (path, type) for a scalar.
+    def struct(s, k):
+        text, paths = f"struct s{k} {{ ", []
+        for m in range(s.r.randint(1, 6)):
+            t, c = s.r.choice(TYPES), s.r.randrange(8)
+            if c < 3:
+                w = s.r.randint(1, {"c": 8, "s": 16, "i": 32, "l": 64}[t.replace("unsigned ", "").replace("unsigned", "int")[0]])
+                text += f"{t} m{m} : {w}; "; paths.append(f".m{m}")
+                if s.r.random() < .1: text += f"{t} : {s.r.choice([0, 1])}; "
+            elif c == 3: text += f"{t} m{m}[3]; "; paths += [f".m{m}[{i}]" for i in range(3)]
+            elif c == 4 and s.structs:
+                j = s.r.randrange(len(s.structs)); text += f"struct s{j} m{m}; "; paths += [f".m{m}{p}" for p in s.structs[j]]
+            else: text += f"{t} m{m}; "; paths.append(f".m{m}")
+        s.structs.append(paths)
+        return text + "};\n"
+    def values(s, k): return "{" + ", ".join(s.const() for _ in range(s.r.randint(1, len(s.structs[k])))) + "}"
     def init(s):
         k = s.r.randrange(4)
         if k == 0: return ""
@@ -32,6 +48,7 @@ class Gen:
     def expr(s, d, vs):
         r = s.r
         if d > 0 and s.arrays and r.random() < .12: return s.element(d, vs)
+        if s.fields and r.random() < .15: return r.choice(s.fields)
         if d <= 0 or r.random() < .15: return r.choice(vs) if vs and r.random() < .7 else s.const()
         e = lambda: s.expr(d - 1, vs)
         u = lambda: f"((unsigned long long)({e()}))" if r.random() < .5 else f"((unsigned)({e()}))"
@@ -85,6 +102,19 @@ class Gen:
         for _ in range(s.r.randint(0, 3)):
             s.n += 1; g = f"g{s.n}"; s.scalars.append(g)
             text += f"{s.r.choice(['', 'static '])}{s.r.choice(TYPES)} {g}{s.r.choice(['', ' = ' + s.const()])};\n"
+        objects = []
+        for k in range(s.r.randint(0, 3)):
+            text += s.struct(k); s.n += 1; o = f"o{s.n}"; objects.append((o, k))
+            text += f"{s.r.choice(['', 'static '])}struct s{k} {o}{s.r.choice(['', ' = ' + s.values(k)])};\n"
+        if s.r.random() < .5:
+            text += f"enum {{ E1, E2 = {s.r.randint(-9, 9)}, E3, E4 = E3 * 2 + (int)sizeof(int[E2 * E2 + 1]) }};\n"; s.scalars_ro = ["E1", "E2", "E3", "E4"]
+        else: s.scalars_ro = []
+        s.fields = [o + p for o, k in objects for p in s.structs[k]] + s.scalars_ro
+        for o, k in objects:
+            a, b = s.r.choice(s.structs[k]), s.r.choice(s.structs[k]); keep = s.fields
+            s.fields = keep + ["a" + a, "b->" + b[1:]]
+            text += f"struct s{k} mk{k}(struct s{k} a, {s.r.choice(TYPES)} x, struct s{k} *b) {{ a{a} {s.r.choice(['=', '+=', '^='])} (unsigned)({s.expr(2, ['x'])}); {s.r.choice(['return a;', 'if (x & 1) return *b; return a;', f'struct s{k} c = a; c{b} = (unsigned)x; return c;'])} }}\n"
+            s.fields = keep
         s.shared = len(s.arrays)
         for i in range(s.r.randint(2, 6)):
             n = s.r.randint(0, 6); ps = [f"p{j}" for j in range(n)]
@@ -93,9 +123,18 @@ class Gen:
             s.funcs.append((f"f{i}", n))
         text += "int main() { unsigned long long h = 7;\n"
         s.shared = 0; text += s.block(3, s.scalars + ['h'], s.scalars + ['h'], False) + "\n"
+        for o, k in objects:
+            w = s.r.choice(s.structs[k])
+            for _ in range(3):
+                text += s.r.choice([f"{o} = mk{k}({o}, {s.expr(2, s.scalars)}, &{o});", f"{o} = mk{k}(mk{k}({o}, 1, &{o}), 2, &(struct s{k}){s.values(k)});",
+                    f"{o}{w} {s.r.choice(['=', '+=', '|=', '^='])} (unsigned)({s.expr(2, s.scalars)});", f"{{ struct s{k} t = {s.values(k)}, *p = &t; h += (unsigned long long)(p->{w[1:]} = {s.const()}); *p = {o}; {o} = t; }}",
+                    f"h ^= (unsigned long long)mk{k}({o}, 3, &{o}){w};", f"{{ struct s{k} t[2] = {{{o}, {s.values(k)}}}; {o} = t[{s.expr(1, s.scalars)} ? 0 : 1]; }}"]) + "\n"
         for f, n in s.funcs:
             for _ in range(3): text += f"h = h * 31 + {f}({', '.join(s.const() for _ in range(n))});\n"
         for g in s.scalars: text += f'printf("{g} %lld\\n", (long long){g});\n'
+        for o, k in objects:
+            text += f'printf("{o} size %d\\n", (int)sizeof {o});\n'
+            for p in s.structs[k]: text += f'printf("{o}{p} %lld\\n", (long long){o}{p});\n'
         for a in s.arrays: text += f'for (int i = 0; i < 8; i++) printf("{a}[%d] %lld\\n", i, (long long){a}[i]);\n'
         return text + "return (int)(h ^ (h >> 32)); }\n"
 

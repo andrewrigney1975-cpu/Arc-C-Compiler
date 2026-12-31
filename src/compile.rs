@@ -234,6 +234,7 @@ fn resolve_types(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "sy_check", 0)?;
     p.pass(TOK, "use_names", 0)?;
     checkpoint(p, false)?;
+    p.pass(TOK, "tag_links", 0)?;
     p.pass(TOK, "canon_records", 0)?;
     p.pass(DCL, "canon_dcls", 0)?;
     p.pass(NAME, "link_clear", 0)?;

@@ -12,7 +12,7 @@ CHUNK  uint   starts
 CHUNK  uchar  entry skip
 REGION ulong  region
 DIAG   uchar  names diag
-NAME   uint   name_tok name_lo name_hi ext_def ext_tent
+NAME   uint   name_tok name_lo name_hi tag_lo tag_hi ext_def ext_tent
 NAME   uchar  name_kind
 
 # Tokens: lexical

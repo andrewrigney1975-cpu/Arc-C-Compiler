@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2026-12-31. Milestones 0 to 4 are done; milestone 5 is next.
+Status: draft 2, 2026-12-31. Milestones 0 to 5 are done; milestone 6 is next.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -340,6 +340,9 @@ to. This replaces the level-by-level passes planned earlier, and has no depth li
 other. Each is one row of a table. A pass finishes every row whose inputs were finished in an earlier round, and
 is recorded 24 times. Rounds with nothing left to do cost about a microsecond.
 
+**Structs.** Layout follows MSVC, including bit-fields, because Windows C code expects it. Members are found by scanning the
+struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
+
 **Initialisers.** One work-item walks each initialiser, including omitted braces and designators, and gives every value an
 offset and a type. A very large table is therefore walked sequentially. Values may be numbers or addresses plus an offset.
 
@@ -435,6 +438,7 @@ including writing a PE file from the GPU.
 | Long submissions survive | 126 passes, 5.7 s, one submission | No GPU reset |
 | M3 code is right | Random programs against Clang | 400 of 400 return the same value |
 | M4 code is right | Random programs with arrays, pointers, initialisers, `printf` | 600 of 600 print the same output |
+| M5 code is right | Random programs with structs, bit-fields, enums, and structs passed and returned by value | 600 of 600 print the same output, including `sizeof` |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |
 | Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |

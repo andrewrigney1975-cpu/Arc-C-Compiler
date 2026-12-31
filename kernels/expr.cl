@@ -471,15 +471,27 @@ static void type_node(const Ctx *c, uint t) {
             if (known_addr(c, x)) set_place(c, t, sym_of(c, x), c->cval[x]);
             return;
         case N_ADDR:
-            if (!take_address(c, x)) { fail(c, t, E_LVALUE); return; }
+            if (bits_of(c, x) || !take_address(c, x)) { fail(c, t, E_LVALUE); return; }
             c->ty[t] = c->ty[x] + PTR;
             if (c->cst[x] >= C_ADDR) set_addr(c, t, C_ADDR, c->csym[x], c->cval[x]);
             return;
         case N_PREINC: case N_PREDEC: case N_POSTINC: case N_POSTDEC: {
-            uint o = x == NONE ? l : x, ty = value_type(c, o);
+            uint o = x == NONE ? l : x, ty = bits_of(c, o) ? c->ty[o] : value_type(c, o);
             if (!is_scalar(ty) || ty == PTR + TY_VOID) break;
             if (!take_address(c, o) || rec_kind(c, c->ty[o])) { fail(c, t, E_LVALUE); return; }
             c->ty[t] = ty;
+            return;
+        }
+        case N_DOT: case N_ARROW: {
+            uint ty = r == N_DOT ? c->ty[l] : IS_PTR(a) ? a - PTR : TY_NONE;
+            if (!is_struct(c, ty)) break;
+            if (size_of(c, ty) == UNKNOWN) { fail(c, t, E_INCOMPLETE); return; }
+            uint d = find_member(c, ty - TY_REC, t + 1);
+            if (d == NONE) { fail(c, t + 1, E_MEMBER); return; }
+            c->use[t + 1] = d;
+            c->ty[t] = c->dcl_type[d];
+            c->ld[t] = is_scalar(c->ty[t]);
+            if (r == N_DOT ? c->cst[l] == C_PLACE : known_addr(c, l)) set_place(c, t, r == N_DOT ? c->csym[l] : sym_of(c, l), c->cval[l] + c->dcl_off[d]);
             return;
         }
         case N_CALL: type_call(c, t); return;
@@ -533,6 +545,7 @@ static void type_node(const Ctx *c, uint t) {
         }
         case N_ASSIGN: case N_OPASSIGN: {
             if (!take_address(c, l) || rec_kind(c, c->ty[l]) == R_ARRAY || rec_kind(c, c->ty[l]) == R_FUNC) { fail(c, t, E_LVALUE); return; }
+            a = c->ty[l];
             c->ty[t] = a;
             if (r == N_ASSIGN) { convert(c, x, a, t); return; }
             uint op = base_operator(k);
@@ -692,7 +705,7 @@ static bool ready(const Ctx *c, uint lo, uint hi, uint self, uint round) {
     }
     for (uint p = lo; p <= hi; p++) {
         uint d = c->use[p];
-        if (c->kind[p] == '(' && c->pk[p] == P_TYPE && pending(c, c->dcl_type[literal_dcl(c, p - 1)], through, round)) return false;
+        if (c->kind[p] == '(' && c->pk[p] == P_TYPE && pending(c, c->dcl_type[literal_dcl(c, p)], through, round)) return false;
         if (d == NONE) continue;
         if (c->dcl_kind[d] == D_ENUMC) {
             uint when = c->dcl_size[d];

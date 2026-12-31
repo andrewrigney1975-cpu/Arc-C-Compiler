@@ -209,7 +209,7 @@ enum {
 #define TY_ID(t) ((t) & (PTR - 1))
 #define IS_PTR(t) ((t) >= PTR)
 #define UNKNOWN 0xffffffff
-enum { R_NOTHING, R_ALIAS, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind
+enum { R_NOTHING, R_ALIAS, R_TAG, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind; the first three vanish early
 
 inline bool is_int(uint t) { return t >= TY_BOOL && t <= TY_ULLONG; }
 inline bool is_float(uint t) { return t >= TY_FLOAT && t <= TY_LDOUBLE; }
@@ -268,13 +268,17 @@ inline uint pointee(const Ctx *c, uint t) {
 #define DF_PARAM 16
 #define DF_MEMBER 32
 #define DF_ABSTRACT 64 // type name in a cast or sizeof
-enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT }; // dcl_kind
+enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT, D_TAG }; // dcl_kind
+
+#define TAG 0x80000000u // added to a name to look among struct, union and enum tags
+inline uint rows_from(const Ctx *c, uint name) { return name & TAG ? c->tag_lo[name & ~TAG] : c->name_lo[name]; }
+inline uint rows_to(const Ctx *c, uint name) { return name & TAG ? c->tag_hi[name & ~TAG] : c->name_hi[name]; }
 
 // The declaration of `name` visible at token t, as a DCL row, or NONE.
 static uint lookup(const Ctx *c, uint name, uint t) {
-    uint lo = c->name_lo[name];
+    uint lo = rows_from(c, name);
     if (lo == NONE) return NONE;
-    uint a = lo, b = c->name_hi[name]; // last row declared before t
+    uint a = lo, b = rows_to(c, name); // last row declared before t
     while (a < b) {
         uint mid = (a + b) / 2;
         if (c->dcl_name[c->sy_dcl[mid]] < t) a = mid + 1; else b = mid;
@@ -382,8 +386,25 @@ static uint common_type(uint a, uint b) {
     return basic_size(s) > basic_size(u) ? s : s + 1;
 }
 
+// Bit-field of the member that node t names: start | width << 8, or 0.
+static uint bits_of(const Ctx *c, uint t) {
+    t = strip_groups(c, t);
+    return (c->role[t] == N_DOT || c->role[t] == N_ARROW) && c->use[t + 1] != NONE ? c->dcl_bits[c->use[t + 1]] : 0;
+}
+
+// Structs of 1, 2, 4 or 8 bytes travel in registers, others by address.
+static bool by_address(const Ctx *c, uint ty) {
+    if (!is_struct(c, ty)) return false;
+    uint n = size_of(c, ty);
+    return n > 8 || (n & (n - 1));
+}
+
 // The type of node t once used as a value: arrays and functions become pointers.
 static uint value_type(const Ctx *c, uint t) {
+    if (c->ty[t] == TY_UINT || c->ty[t] == TY_ULONG) { // narrow unsigned bit-fields promote to int
+        uint bits = bits_of(c, t);
+        if (bits && bits >> 8 < 32 && c->ld[strip_groups(c, t)]) return TY_INT;
+    }
     uint ty = c->ty[t], k = rec_kind(c, ty);
     return k == R_ARRAY ? c->ty_child[ty - TY_REC] + PTR : k == R_FUNC ? ty + PTR : ty;
 }

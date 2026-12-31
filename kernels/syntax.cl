@@ -330,8 +330,14 @@ PASS(ds_walk, S_DS) {
         else if ((k == K_STRUCT || k == K_UNION || k == K_ENUM) && base == NONE && !seen && !longs) {
             c->isdecl[t] = 1;
             c->ds_ref[i] = t;
-            base = k == K_ENUM ? TY_INT : TY_REC + t; // resolved with the tags
-            if (c->kind[t + 1] == T_ID) c->isdecl[++t] = 1;
+            base = k == K_ENUM ? TY_INT : TY_REC + t;
+            if (k != K_ENUM) c->ty_kind[t] = R_TAG; // resolved once tags are known
+            if (c->kind[t + 1] == T_ID) {
+                c->isdecl[++t] = 1;
+                // Bodies and `struct S;` declare the tag. Other mentions only use it.
+                if (c->kind[t + 1] == '{' || (c->kind[t + 1] == ';' && t == s + 1)) c->t3[t] = 1;
+            }
+            if (k != K_ENUM && c->kind[t + 1] == '{') c->ty_kind[t + 1] = k == K_STRUCT ? R_STRUCT : R_UNION;
             if (c->kind[t + 1] == '{') { t = c->match[t + 1]; c->isdecl[c->match[t]] = 1; }
             else if (c->kind[t] != T_ID) { fail(c, t + 1, E_NAME); return; }
         } else if (k == T_ID && base == NONE && !seen && !longs) {
@@ -397,8 +403,9 @@ PASS(dcl_walk, S_DCL) {
     c->dcl_off[i] = 0;
     c->dcl_def[i] = NONE;
     if (d == NONE) {
+        uint p = c->kind[t - 1];
         c->dcl_name[i] = t;
-        c->dcl_kind[i] = D_ENUMC;
+        c->dcl_kind[i] = p == K_STRUCT || p == K_UNION || p == K_ENUM ? D_TAG : D_ENUMC;
         c->dcl_type[i] = TY_INT;
         c->dcl_end[i] = t + 1;
         c->dcl_scope[i] = block_end(c, t);
@@ -477,17 +484,17 @@ PASS(dcl_walk, S_DCL) {
 
 PASS(sy_fill, S_DCL) {
     uint k = c->dcl_kind[i], name = c->dcl_name[i];
-    c->sy_key[i] = name == NONE || k == D_MEMBER || k == D_ABSTRACT ? NONE : c->val[name];
+    c->sy_key[i] = name == NONE || k == D_MEMBER || k == D_ABSTRACT ? NONE : c->val[name] | (k == D_TAG ? TAG : 0);
     c->sy_dcl[i] = i;
 }
-PASS(sy_clear, S_NAME) { c->name_lo[i] = NONE; }
+PASS(sy_clear, S_NAME) { c->name_lo[i] = c->tag_lo[i] = NONE; }
 PASS(sy_index, S_DCL) {
     uint k = c->sy_key[i];
     c->sy_inv[i] = ~c->dcl_scope[c->sy_dcl[i]];
     c->sy_link[i] = NONE;
     if (k == NONE) return;
-    if (i == 0 || c->sy_key[i - 1] != k) c->name_lo[k] = i;
-    if (i + 1 == COUNT(c->st, S_DCL) || c->sy_key[i + 1] != k) c->name_hi[k] = i + 1;
+    if (i == 0 || c->sy_key[i - 1] != k) *(k & TAG ? &c->tag_lo[k & ~TAG] : &c->name_lo[k]) = i;
+    if (i + 1 == COUNT(c->st, S_DCL) || c->sy_key[i + 1] != k) *(k & TAG ? &c->tag_hi[k & ~TAG] : &c->name_hi[k]) = i + 1;
 }
 // Links each declaration to the nearest earlier one whose scope outlasts it.
 PASS(sy_links, S_DCL) {
@@ -510,11 +517,12 @@ inline bool file_scope(const Ctx *c, uint d) { return c->enc[c->dcl_tok[d]] == N
 PASS(sy_check, S_DCL) {
     uint key = c->sy_key[i], d = c->sy_dcl[i];
     if (key == NONE) return;
-    for (uint j = i, steps = 0; j-- > c->name_lo[key] && steps < 64; steps++) {
+    for (uint j = i, steps = 0; j-- > rows_from(c, key) && steps < 64; steps++) {
         if (c->sy_inv[j] < c->sy_inv[i]) break; // an outer scope
         if (c->sy_inv[j] > c->sy_inv[i]) continue; // a finished inner scope
         uint o = c->sy_dcl[j], a = c->dcl_kind[d], b = c->dcl_kind[o];
         bool linked = a == b && (a == D_FUNC || (a == D_VAR && (file_scope(c, d) || (decl_flags(c, d) & DF_EXTERN))));
+        if (a == D_TAG && (c->kind[c->dcl_end[d]] != '{' || c->kind[c->dcl_end[o]] != '{')) linked = true;
         if (a == D_PARAM && c->enc[c->dcl_tok[d]] != c->enc[c->dcl_tok[o]]) linked = true; // separate prototypes
         if (!linked && !(a == D_TYPEDEF && b == a && file_scope(c, d))) fail(c, c->dcl_name[d], E_REDEFINED);
         break;
@@ -539,11 +547,48 @@ PASS(use_names, S_TOK) {
 
 // ---- Resolving types ---------------------------------------------------------
 
+static bool tag_body(const Ctx *c, uint d) { return c->kind[c->dcl_end[d]] == '{'; }
+
+// Points each mention of a struct or union at the token that stands for it: the
+// '{' of its body, or a name token if it has none.
+PASS(tag_links, S_TOK) {
+    if (c->ty_kind[i] != R_TAG) return;
+    uint n = i + 1;
+    if (c->kind[n] == '{') { c->ty_child[i] = n; return; }
+    if (c->kind[n + 1] == '{') { c->ty_child[i] = n + 1; return; }
+    uint name = c->val[n] | TAG, d = lookup(c, name, n + 1), lo = rows_from(c, name), hi = lo == NONE ? 0 : rows_to(c, name);
+    if (d == NONE) { // the first mention may come before the declaration
+        uint files = COUNT(c->st, S_FILE), f = file_of(c->file_off, files, c->pos[i]);
+        for (uint j = lo; j < hi && d == NONE; j++) {
+            uint o = c->sy_dcl[j], end = c->dcl_scope[o];
+            if (end < i || file_of(c->file_off, files, c->pos[c->dcl_name[o]]) != f) continue;
+            if (c->kind[end] == '}' ? c->match[end] < i : true) d = o;
+        }
+    }
+    uint rec = n;
+    if (d != NONE) {
+        uint first = NONE;
+        rec = NONE;
+        for (uint j = lo; j < hi && rec == NONE; j++) {
+            uint o = c->sy_dcl[j];
+            if (c->dcl_scope[o] != c->dcl_scope[d]) continue;
+            if (first == NONE) first = c->dcl_name[o];
+            if (tag_body(c, o)) rec = c->dcl_end[o];
+        }
+        if (rec == NONE) rec = first;
+    }
+    if (c->kind[rec] != '{') c->ty_kind[rec] = R_STRUCT;
+    c->ty_child[i] = rec;
+}
+
 static uint canon(const Ctx *c, uint t) {
     for (;;) {
         uint id = TY_ID(t);
-        if (id < TY_REC || c->ty_kind[id - TY_REC] != R_ALIAS) return t;
-        t = c->dcl_type[c->ty_child[id - TY_REC]] + (t - id);
+        if (id < TY_REC) return t;
+        uint k = c->ty_kind[id - TY_REC], to = c->ty_child[id - TY_REC];
+        if (k == R_ALIAS) t = c->dcl_type[to] + (t - id);
+        else if (k == R_TAG) t = TY_REC + to + (t - id);
+        else return t;
     }
 }
 PASS(canon_records, S_TOK) {

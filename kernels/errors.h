@@ -26,7 +26,7 @@
     X(E_BREAK, "'%' is not inside a loop or switch") \
     X(E_RETURN, "return value does not match the function type at '%'") \
     X(E_UNSUPPORTED, "'%' is not supported here yet") \
-    X(E_SIZE, "invalid array size before '%'") \
+    X(E_SIZE, "invalid size before '%'") \
     X(E_NOT_CONST, "'%' starts a value that is not constant") \
     X(E_INIT, "invalid initialiser at '%'") \
     X(E_EXCESS, "too many values in the initialiser at '%'") \

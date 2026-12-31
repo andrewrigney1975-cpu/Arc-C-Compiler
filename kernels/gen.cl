@@ -16,9 +16,21 @@ enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9 };
 constant uchar slot_reg[7] = {3, 6, 7, 12, 13, 14, 15};
 #define SAVED 56 // bytes of preserved registers below rbp
 
+// True if node t is an argument of a call.
+static bool is_argument(const Ctx *c, uint t) {
+    uint p = c->parent[t];
+    return p != NONE && c->role[t] != N_ARG && (c->role[p] == N_ARG || (c->role[p] == N_CALL && c->rc[p] == t));
+}
+// Struct arguments passed by address need a copy, unless the struct is itself temporary.
+static bool copies_argument(const Ctx *c, uint t) {
+    uint r = c->role[strip_groups(c, t)];
+    return is_argument(c, t) && r != N_CALL && r != N_LITERAL && by_address(c, c->ty[t]);
+}
 // Size of the frame temporary that node t needs, a multiple of 8.
 static uint temp_size(const Ctx *c, uint t) {
-    return c->role[t] == N_LITERAL ? (size_of(c, c->ty[t]) + 7) & ~7u : 0;
+    uint r = c->role[t];
+    if (r <= N_SEP || (r != N_LITERAL && !is_struct(c, c->ty[t]))) return 0;
+    return r == N_LITERAL || r == N_CALL || copies_argument(c, t) ? (size_of(c, c->ty[t]) + 7) & ~7u : 0;
 }
 
 typedef struct {
@@ -223,6 +235,37 @@ static void scale_rcx(Out *o, uint size) {
     b4(o, size);
 }
 
+inline void shift_imm(Out *o, uint how, uint reg, uint by) { if (by) { rr(o, 1, 0xc1, how, reg); b1(o, by); } }
+#define SHL 4
+#define SHR 5
+#define SAR 7
+inline uint unsigned_of_size(uint n) { return n == 1 ? TY_UCHAR : n == 2 ? TY_USHORT : n == 4 ? TY_UINT : TY_ULLONG; }
+
+// Loads a scalar into rax, or part of one if `bits` describes a bit-field.
+static void load_part(Out *o, uint base, uint disp, uint type, uint bits) {
+    if (!bits) { load(o, RAX, base, disp, type); return; }
+    uint at = bits & 255, w = bits >> 8;
+    load(o, RAX, base, disp, unsigned_of_size(basic_size(type)));
+    shift_imm(o, SHL, RAX, 64 - at - w);
+    shift_imm(o, is_unsigned(type) ? SHR : SAR, RAX, 64 - w);
+}
+// Stores rax. For bit-fields rax becomes the value as stored. Uses rcx, rdx, r9.
+static void store_part(Out *o, uint base, uint disp, uint type, uint bits) {
+    if (!bits) { store(o, RAX, base, disp, type); return; }
+    uint at = bits & 255, w = bits >> 8, unit = unsigned_of_size(basic_size(type));
+    ulong mask = (w == 64 ? ~0UL : (1UL << w) - 1) << at;
+    load(o, R9, base, disp, unit);
+    load_imm(o, RCX, ~mask);
+    rr(o, 1, 0x21, RCX, R9);
+    rr(o, 1, 0x89, RAX, RDX);
+    shift_imm(o, SHL, RDX, 64 - w);
+    shift_imm(o, SHR, RDX, 64 - w - at);
+    rr(o, 1, 0x09, RDX, R9);
+    store(o, R9, base, disp, unit);
+    shift_imm(o, SHL, RAX, 64 - w);
+    shift_imm(o, is_unsigned(type) ? SHR : SAR, RAX, 64 - w);
+}
+
 // ---- Nodes -------------------------------------------------------------------
 
 inline uint step_of(const Ctx *c, uint t) { return IS_PTR(t) ? size_of(c, t - PTR) : 1; }
@@ -246,26 +289,9 @@ static void emit_name(Out *o, uint t) {
     if (c->dcl_kind[d] == D_FUNC) mem(o, 1, 0x8d, RAX, RIP, func_offset(c, d));
     else {
         uint base = fixed ? RIP : RBP, at = fixed ? var_offset(c, d) : c->dcl_loc[d];
+        if (c->dcl_kind[d] == D_PARAM && by_address(c, c->dcl_type[d])) { mem(o, 1, 0x8b, RAX, base, at); return; }
         if (c->ld[t]) load(o, RAX, base, at, c->ty[t]);
         else mem(o, 1, 0x8d, RAX, base, at);
-    }
-}
-
-static void emit_call(Out *o, uint t, uint s) {
-    const Ctx *c = o->c;
-    uint n = c->aux[t], fn = strip_groups(c, c->lc[t]);
-    for (uint i = 4; i < n; i++) {
-        get(o, RAX, s + 1 + i);
-        b4(o, 0x24848948); // mov [rsp + disp32], rax
-        b4(o, 8 * i);
-    }
-    for (uint i = 0; i < min(n, 4u); i++) get(o, i == 0 ? RCX : i == 1 ? RDX : i == 2 ? R8 : R9, s + 1 + i);
-    if (direct_call(c, fn)) {
-        b1(o, 0xe8);
-        b4(o, func_offset(c, c->use[fn]) - (o->at + o->n + 4));
-    } else {
-        get(o, RAX, s);
-        b2(o, 0xd0ff); // call rax
     }
 }
 
@@ -273,6 +299,30 @@ static void emit_call(Out *o, uint t, uint s) {
 static uint temp_offset(const Ctx *c, uint t) {
     uint f = c->fn[t] - 1;
     return -(SAVED + c->fn_locals[f] + c->tmp_off[t] - c->tmp_off[c->func_tok[f]] + temp_size(c, t));
+}
+
+static void emit_call(Out *o, uint t, uint s) {
+    const Ctx *c = o->c;
+    uint n = c->aux[t], fn = strip_groups(c, c->lc[t]), hidden = by_address(c, c->ty[t]);
+    if (hidden) mem(o, 1, 0x8d, RCX, RBP, temp_offset(c, t)); // where to put the result
+    for (uint i = 0; i < n; i++) {
+        uint k = i + hidden;
+        if (k < 4) { get(o, k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : R9, s + 1 + i); continue; }
+        get(o, RAX, s + 1 + i);
+        b4(o, 0x24848948); // mov [rsp + disp32], rax
+        b4(o, 8 * k);
+    }
+    if (direct_call(c, fn)) {
+        b1(o, 0xe8);
+        b4(o, func_offset(c, c->use[fn]) - (o->at + o->n + 4));
+    } else {
+        get(o, RAX, s);
+        b2(o, 0xd0ff); // call rax
+    }
+    if (!hidden && is_struct(c, c->ty[t])) { // a small struct came back in rax
+        mem(o, 1, 0x89, RAX, RBP, temp_offset(c, t));
+        mem(o, 1, 0x8d, RAX, RBP, temp_offset(c, t));
+    }
 }
 
 static void emit_node(Out *o, uint t) {
@@ -313,6 +363,13 @@ static void emit_node(Out *o, uint t) {
             if (c->ld[t]) load(o, RAX, RAX, 0, ty);
             break;
         }
+        case N_DOT: case N_ARROW: {
+            uint d = c->use[t + 1];
+            get(o, RAX, s);
+            if (c->ld[t]) load_part(o, RAX, c->dcl_off[d], ty, c->dcl_bits[d]);
+            else if (c->dcl_off[d]) mem(o, 1, 0x8d, RAX, RAX, c->dcl_off[d]);
+            break;
+        }
         case N_NEG: get(o, RAX, s); rr(o, is_wide(ty), 0xf7, 3, RAX); break;
         case N_NOT: get(o, RAX, s); rr(o, is_wide(ty), 0xf7, 2, RAX); break;
         case N_LNOT:
@@ -322,15 +379,15 @@ static void emit_node(Out *o, uint t) {
             b3(o, 0xc0b60f);
             break;
         case N_PREINC: case N_PREDEC: case N_POSTINC: case N_POSTDEC: {
-            uint step = step_of(c, ty);
+            uint step = step_of(c, ty), bits = bits_of(c, x == NONE ? l : x);
             if (r == N_PREDEC || r == N_POSTDEC) step = -step;
             get(o, R8, s);
-            load(o, RAX, R8, 0, ty);
-            if (r == N_POSTINC || r == N_POSTDEC) rr(o, 1, 0x89, RAX, RCX);
+            load_part(o, R8, 0, ty, bits);
+            if (r == N_POSTINC || r == N_POSTDEC) put(o, s, RAX);
             b2(o, 0x0548); b4(o, step); // add rax, step
             convert_rax(o, TY_LLONG, ty);
-            store(o, RAX, R8, 0, ty);
-            if (r == N_POSTINC || r == N_POSTDEC) rr(o, 1, 0x89, RCX, RAX);
+            store_part(o, R8, 0, ty, bits);
+            if (r == N_POSTINC || r == N_POSTDEC) in_rax = false;
             break;
         }
         case N_BINARY: {
@@ -349,21 +406,27 @@ static void emit_node(Out *o, uint t) {
             break;
         }
         case N_ASSIGN:
-            get(o, RCX, s);
             get(o, RAX, s + 1);
-            store(o, RAX, RCX, 0, ty);
+            if (is_struct(c, ty)) {
+                get(o, RCX, s);
+                copy(o, size_of(c, ty));
+                in_rax = false; // the value is the left side's address
+                break;
+            }
+            get(o, R8, s);
+            store_part(o, R8, 0, ty, bits_of(c, l));
             break;
         case N_OPASSIGN: {
             uint op = base_operator(k), b = value_type(c, x);
             uint as = IS_PTR(ty) ? ty : op == T_SHL || op == T_SHR ? promote(ty) : common_type(ty, b);
             get(o, R8, s);
-            load(o, RAX, R8, 0, ty);
+            load_part(o, R8, 0, ty, bits_of(c, l));
             convert_rax(o, ty, as);
             get(o, RCX, s + 1);
             if (IS_PTR(ty)) scale_rcx(o, size_of(c, ty - PTR));
             binary(o, op, as);
             convert_rax(o, as, ty);
-            store(o, RAX, R8, 0, ty);
+            store_part(o, R8, 0, ty, bits_of(c, l));
             break;
         }
         case N_CALL: emit_call(o, t, s); break;
@@ -375,6 +438,17 @@ static void emit_node(Out *o, uint t) {
             break;
         case N_COLON: case N_ARG: return;
         default: in_rax = false; // the operand's value is already in the slot
+    }
+    if (is_struct(c, ty) && is_argument(c, t)) {
+        if (!in_rax) get(o, RAX, s);
+        in_rax = true;
+        if (!by_address(c, ty)) load(o, RAX, RAX, 0, unsigned_of_size(size_of(c, ty)));
+        else if (copies_argument(c, t)) {
+            uint at = temp_offset(c, t);
+            mem(o, 1, 0x8d, RCX, RBP, at);
+            copy(o, size_of(c, ty));
+            mem(o, 1, 0x8d, RAX, RBP, at);
+        }
     }
     if (!needs_code(have, conv)) conv = TY_NONE;
     if (!in_rax && conv == TY_NONE) return;
@@ -429,7 +503,7 @@ static void emit_init(Out *o, uint root) {
     const Ctx *c = o->c;
     uint ty = c->ini_ty[root], at = object_offset(c, c->ini_own[root]) + c->ini_off[root];
     get(o, RAX, c->sd[c->lo[root]]);
-    if (is_scalar(ty)) { store(o, RAX, RBP, at, ty); return; }
+    if (is_scalar(ty)) { store_part(o, RBP, at, ty, c->ini_bits[root]); return; }
     uint n = size_of(c, ty);
     if (rec_kind(c, ty) == R_ARRAY) n = min(n, size_of(c, c->ty[strip_groups(c, root)]));
     mem(o, 1, 0x8d, RCX, RBP, at);
@@ -496,6 +570,14 @@ static void emit_self(Out *o, uint t) {
         if (root == NONE) return;
         if (c->kind[before] == K_RETURN) {
             get(o, RAX, 0);
+            if (is_struct(c, type)) {
+                uint n = size_of(c, type);
+                if (by_address(c, type)) {
+                    mem(o, 1, 0x8b, RCX, RBP, 16); // the caller's hidden argument
+                    copy(o, n);
+                    mem(o, 1, 0x8b, RAX, RBP, 16);
+                } else load(o, RAX, RAX, 0, unsigned_of_size(n));
+            }
             jump(o, exit);
         }
         return;
@@ -591,7 +673,7 @@ PASS(local_offsets, S_DCL) {
     if (c->dcl_size[i]) c->dcl_loc[i] = -(SAVED + c->dcl_loc[i] - c->fn_base[c->fn[c->dcl_tok[i]] - 1] + c->dcl_size[i]);
 }
 PASS(param_offsets, S_FUNC) {
-    uint d = c->fn_dcl[i], k = 0;
+    uint d = c->fn_dcl[i], k = by_address(c, c->ty_child[c->dcl_type[c->fn_dcl[i]] - TY_REC]);
     Params q = params_begin(c, c->dcl_type[d] - TY_REC);
     for (uint p = params_next(c, &q); p != NONE; p = params_next(c, &q)) {
         c->dcl_loc[p] = 16 + 8 * k++;
@@ -603,7 +685,7 @@ PASS(frame_needs, S_TOK) {
     if (c->nocode[i] || c->role[i] <= N_SEP) return;
     uint f = c->fn[i] - 1;
     if (c->sd[i] + 2 > 7) atomic_max(ATOMIC(c->fn_slots[f]), c->sd[i] + 2);
-    if (c->role[i] == N_CALL && c->aux[i] > 4) atomic_max(ATOMIC(c->fn_args[f]), c->aux[i]);
+    if (c->role[i] == N_CALL) atomic_max(ATOMIC(c->fn_args[f]), c->aux[i] + by_address(c, c->ty[i]));
 }
 
 // arg 0 measures each token's code into t0; arg 1 writes it.
@@ -713,6 +795,16 @@ PASS(write_data, S_EXPR) {
         uint at = s & SYM_STR ? c->link[L_STRS] + c->str_off[s & ~SYM_STR]
                 : c->dcl_kind[s] == D_FUNC ? c->link[L_CODE] + func_offset(c, s) : c->dcl_loc[c->dcl_def[s]];
         v += IMAGE_BASE + at;
+    }
+    uint bits = c->ini_bits[t], w = bits >> 8;
+    if (bits) { // neighbours share these bytes
+        v = (v & (w == 64 ? ~0UL : (1UL << w) - 1)) << (bits & 255);
+        uint low = c->ini_off[t] & 3;
+        global uint *word = (global uint *)(p - low);
+        ulong first = v << 8 * low;
+        atomic_or(ATOMIC(word[0]), (uint)first);
+        if (basic_size(ty) == 8) atomic_or(ATOMIC(word[1]), (uint)(first >> 32));
+        return;
     }
     write_value(p, v, IS_PTR(ty) ? 8 : basic_size(ty));
 }
