@@ -60,7 +60,7 @@ int main() {
     h = mix(h, sizeof(int) + sizeof c * 10 + sizeof(long long) * 100 + sizeof(short) * 1000);
     h = mix(h, 'a' + '\n' + '\x41' + '\101' + '\\'); h = mix(h, -1 < 1u); h = mix(h, (char)511); h = mix(h, (1, 2, 3));
     c += 100; h = mix(h, c); s <<= 3; h = mix(h, s); uc -= 50; h = mix(h, uc); big |= 5; big ^= 0xff; big %= 1000003; h = mix(h, big);
-    i = 5; i = i++ + ++i * 0; h = mix(h, 1 ? 2 ? 3 : 4 : 5); h = mix(h, 0 ? 2 : 0 ? 4 : 5); h = mix(h, (i = 3, i + 1) ? i : 9);
+    i = 5; i++; ++i; h = mix(h, 1 ? 2 ? 3 : 4 : 5); h = mix(h, 0 ? 2 : 0 ? 4 : 5); h = mix(h, (i = 3, i + 1) ? i : 9);
     h = mix(h, ~i & 0xff | 0x100); h = mix(h, 2147483648); h = mix(h, 0x80000000); h = mix(h, 1 - 2 - 3 - (4 - 5)); h = mix(h, 100 / 5 * 3 % 7 << 2 >> 1);
     return (int)(h ^ h >> 32);
 }

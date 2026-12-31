@@ -409,7 +409,10 @@ static void type_node(const Ctx *c, uint t) {
             if (!ok) { fail(c, t, E_CONVERT); return; }
             c->ty[t] = to;
             c->conv[x] = to;
-            if (c->cst[x] && !is_float(to) && !is_float(b) && to != TY_VOID) set_const(c, t, c->cval[x]);
+            if (c->cst[x] && !is_float(to) && !is_float(b) && to != TY_VOID) {
+                set_const(c, t, c->cval[x]);
+                c->cval[x] = c->cval[t]; // literals are loaded already converted
+            }
             return;
         }
         case N_SIZEOF_TYPE: case N_SIZEOF: {

@@ -30,7 +30,7 @@ class Gen:
         if k == 8: return f"({e()} {r.choice(['&&', '||'])} {e()})"
         if k == 9: return f"({e()} ? {e()} : {e()})"
         if k == 10: return f"{r.choice(['-', '~'])}{u()}" if r.random() < .7 else f"!({e()})"
-        if k == 11: return f"({r.choice(TYPES)})({e()})"
+        if k == 11: return f"(({r.choice(TYPES)}){r.choice([s.const(), '(' + e() + ')', '(' + e() + ')'])})"
         if k == 12 and s.funcs:
             f, n = r.choice(s.funcs)
             return f"{f}({', '.join(e() for _ in range(n))})"
