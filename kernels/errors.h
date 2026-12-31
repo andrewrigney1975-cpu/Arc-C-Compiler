@@ -1,0 +1,33 @@
+// Error codes and messages. '%' stands for the text of the offending token.
+#define ERRORS(X) \
+    X(E_UNEXPECTED, "unexpected '%'") \
+    X(E_SEMI, "expected ';' before '%'") \
+    X(E_RPAREN, "expected ')' before '%'") \
+    X(E_RBRACKET, "expected ']' before '%'") \
+    X(E_RBRACE, "expected '}' before '%'") \
+    X(E_LPAREN, "expected '(' before '%'") \
+    X(E_COLON, "expected ':' before '%'") \
+    X(E_WHILE, "expected 'while' before '%'") \
+    X(E_EXPR, "expected an expression before '%'") \
+    X(E_TYPE, "expected a type before '%'") \
+    X(E_NAME, "expected a name before '%'") \
+    X(E_CONST, "invalid numeric constant '%'") \
+    X(E_RANGE, "integer constant '%' is too large") \
+    X(E_UNDECLARED, "'%' is not declared") \
+    X(E_NOT_TYPE, "'%' is not a type") \
+    X(E_REDEFINED, "redefinition of '%'") \
+    X(E_UNDEFINED, "undefined symbol '%'") \
+    X(E_LVALUE, "'%' needs something it can assign to") \
+    X(E_OPERANDS, "invalid operands for '%'") \
+    X(E_CONVERT, "cannot convert to the type needed before '%'") \
+    X(E_NOT_FUNC, "called object is not a function at '%'") \
+    X(E_FEW_ARGS, "too few arguments at '%'") \
+    X(E_MANY_ARGS, "too many arguments at '%'") \
+    X(E_BREAK, "'%' is not inside a loop or switch") \
+    X(E_RETURN, "return value does not match the function type at '%'") \
+    X(E_UNSUPPORTED, "'%' is not supported here yet") \
+    X(E_TOO_COMPLEX, "declaration is too complex at '%'") \
+    X(E_NO_MAIN, "undefined symbol 'main'")
+#define X(code, text) code,
+enum { E_NONE, ERRORS(X) };
+#undef X

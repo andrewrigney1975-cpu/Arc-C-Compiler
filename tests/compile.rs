@@ -43,26 +43,34 @@ fn programs_return_their_constant() {
 fn errors_name_the_first_problem_in_each_file() {
     let c = Compiler::new().unwrap();
     for (text, want) in [
-        ("int main(){return 42}", "t.c:1:21: error: expected ';'\n"),
-        ("int main(){\n  return x;\n}", "t.c:2:10: error: expected an integer constant\n"),
-        ("int main(){return 08;}", "t.c:1:19: error: expected an integer constant\n"),
-        ("int main(){return 1.5;}", "t.c:1:19: error: expected an integer constant\n"),
-        ("int main(){return 99999999999999999999;}", "t.c:1:19: error: integer constant is too large\n"),
-        ("int main(){return 1;", "t.c:1:21: error: expected '}'\n"),
-        ("int return(){return 1;}", "t.c:1:5: error: expected a function name\n"),
-        ("int main(){return 1;} @\nint x", "t.c:1:23: error: expected 'int'\n"),
-        ("int a(){return 1;}\nfloat b(){return 1;}\nint c({", "t.c:2:1: error: expected 'int'\n"),
-        ("int \\\nma\\\r\nin(){\\\n\\\n\n return\\\n x;}", "t.c:7:2: error: expected an integer constant\n"),
-        ("int f(){return 1;}\nint main(){return 1;}\nint f(){return 2;}", "t.c:3:5: error: redefinition of a function\n"),
-        ("int main(){return 1;} /* open", "t.c OK"),
-        ("int a(){return 1;}", "error: undefined symbol 'main'\n"),
-        ("", "error: undefined symbol 'main'\n"),
-        ("int main(){return 1;}int main(){return 2;}", "t.c:1:26: error: redefinition of a function\n"),
+        ("int main(){return 42}", "1:21: error: expected ';' before '}'"),
+        ("int main(){\n  return x;\n}", "2:10: error: 'x' is not declared"),
+        ("int main(){return 08;}", "1:19: error: invalid numeric constant '08'"),
+        ("int main(){return 99999999999999999999;}", "1:19: error: integer constant '99999999999999999999' is too large"),
+        ("int main(){return 1;", "1:21: error: expected '}' before 'end of file'"),
+        ("int main(){return (1;}", "1:22: error: expected ')' before '}'"),
+        ("int main(){return 1;}}", "1:22: error: unexpected '}'"),
+        ("int return(){return 1;}", "1:5: error: expected a name before 'return'"),
+        ("int main(){return 1;} @\nint x;", "1:23: error: unexpected '@'"),
+        ("int \\\nma\\\r\nin(){\\\n\\\n\n return\\\n x;}", "7:2: error: 'x' is not declared"),
+        ("int f(){return 1;}\nint main(){return 1;}\nint f(){return 2;}", "3:5: error: redefinition of 'f'"),
+        ("int main(){int a; int a;}", "1:23: error: redefinition of 'a'"),
+        ("int main(){break;}", "1:12: error: 'break' is not inside a loop or switch"),
+        ("int main(){int a = ;}", "1:20: error: expected an expression before ';'"),
+        ("int main(){int a = 1 + ;}", "1:24: error: expected an expression before ';'"),
+        ("int main(){int a; a = 1 2;}", "1:25: error: expected ';' before '2'"),
+        ("int main(){5 = 3;}", "1:14: error: '=' needs something it can assign to"),
+        ("int main(){int a; return a ? 1;}", "1:31: error: expected ':' before ';'"),
+        ("int f(int a){return a;} int main(){return f();}", "1:45: error: too few arguments at ')'"),
+        ("int f(int a){return a;} int main(){return f(1,2);}", "1:47: error: too many arguments at '2'"),
+        ("int main(){if (1) {return 1;} else else;}", "1:36: error: unexpected 'else'"),
+        ("int main(){do ; whil (1);}", "1:17: error: expected 'while' before 'whil'"),
+        ("int g(void); int main(){return g();}", "1:32: error: undefined symbol 'g'"),
     ] {
-        match c.compile(&[src("t.c", text)]).unwrap() {
-            Outcome::Errors(e) => assert_eq!(e, want, "{text}"),
-            Outcome::Executable(_) => assert_eq!("t.c OK", want, "{text}"),
-        }
+        assert_eq!(c.compile(&[src("t.c", text)]).unwrap(), Outcome::Errors(format!("t.c:{want}\n")), "{text}");
+    }
+    for text in ["int a(){return 1;}", ""] {
+        assert_eq!(c.compile(&[src("t.c", text)]).unwrap(), Outcome::Errors("error: undefined symbol 'main'\n".into()));
     }
 }
 
@@ -72,8 +80,8 @@ fn files_are_compiled_together_but_kept_apart() {
     // The first file ends inside a comment and the second inside a function.
     let files = [src("a.c", "int f(){return 1;} /*"), src("b.c", "int main(){return 6;}"), src("empty.c", "")];
     assert_eq!(run("multi", &exe(&c, &files)), 6);
-    let bad = [src("a.c", "int f(){return 1;"), src("b.c", "}\n"), src("ok.c", "int main(){return 1;}"), src("c.c", "\n\n  int 3")];
-    let want = "a.c:1:18: error: expected '}'\nb.c:1:1: error: expected 'int'\nc.c:3:7: error: expected a function name\n";
+    let bad = [src("a.c", "int f(){return 1;"), src("b.c", "}\n"), src("ok.c", "int main(){return 1;}"), src("c.c", "\n\n  int c(void);")];
+    let want = "a.c:1:18: error: expected '}' before 'end of file'\nb.c:1:1: error: unexpected '}'\n";
     assert_eq!(c.compile(&bad).unwrap(), Outcome::Errors(want.into()));
 }
 
@@ -106,6 +114,6 @@ fn large_inputs_grow_tables_and_stay_deterministic() {
     assert_eq!(run("big", &a), 77);
     assert!(a == exe(&c, &[src("big.c", &text)]), "output differs between runs");
     // An error at the very end must still get the right line and column.
-    let text: String = (0..300_000).map(|i| format!("int f{i}(){{return 1;}}\n")).collect::<String>() + "int g(){return ;}";
-    assert_eq!(c.compile(&[src("big.c", &text)]).unwrap(), Outcome::Errors("big.c:300001:16: error: expected an integer constant\n".into()));
+    let text: String = (0..300_000).map(|i| format!("int f{i}(){{return 1;}}\n")).collect::<String>() + "int g(){return +;}";
+    assert_eq!(c.compile(&[src("big.c", &text)]).unwrap(), Outcome::Errors("big.c:300001:17: error: expected an expression before ';'\n".into()));
 }

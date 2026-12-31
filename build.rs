@@ -24,6 +24,30 @@ fn by_ext(dir: &Path, ext: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("ocloc produced no .{ext} file in {}", dir.display()))
 }
 
+/// Generates the C struct of table pointers and the matching Rust list.
+fn pipeline_tables(text: &str) -> (String, String) {
+    let (mut c, mut fields, mut rust, mut rows) = (String::new(), String::new(), String::new(), String::new());
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let mut w = line.split_whitespace();
+        let (Some(slot), Some(ty)) = (w.next(), w.next()) else { continue };
+        if slot == "slots" {
+            for (i, s) in std::iter::once(ty).chain(w).enumerate() {
+                c += &format!("#define S_{s} {i}\n");
+                rust += &format!("pub const {s}: u32 = {i};\n");
+            }
+            continue;
+        }
+        let width = match ty { "uchar" => 1, "ushort" => 2, "uint" => 4, "ulong" => 8, _ => panic!("type {ty}") };
+        for name in w {
+            fields += &format!("    global {ty} *{name};\n");
+            rows += &format!("    ({name:?}, {slot}, {width}),\n");
+        }
+    }
+    c += &format!("typedef struct {{\n    global uint *st;\n{fields}}} Ctx;\n");
+    rust += &format!("/// Name, slot, and bytes per row, in `Ctx` order after `st`.\npub const TABLES: &[(&str, u32, usize)] = &[\n{rows}];\n");
+    (c, rust)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-changed=lexgen.rs");
@@ -40,6 +64,9 @@ fn main() {
         fs::copy(&p, work.join(p.file_name().unwrap())).unwrap();
     }
     fs::write(work.join("lex_tables.h"), lex_tables()).unwrap();
+    let (header, rust) = pipeline_tables(&fs::read_to_string("kernels/tables.txt").unwrap());
+    fs::write(work.join("tables.h"), header).unwrap();
+    fs::write(out.join("tables.rs"), rust).unwrap();
     let mut files: Vec<_> = fs::read_dir("kernels")
         .unwrap()
         .map(|e| e.unwrap().path())

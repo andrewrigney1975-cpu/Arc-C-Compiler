@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2026-12-31. Milestones 0 to 2 are done; milestone 3 is next.
+Status: draft 2, 2026-12-31. Milestones 0 to 3 are done; milestone 4 is next.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -133,39 +133,29 @@ Keywords are recognised once per distinct name rather than once per token.
 
 ### 4.5 Syntax tree
 
-| Column | Type | Notes |
-|---|---|---|
-| `node.kind` | u8 | |
-| `node.parent` | u32 | |
-| `node.sib` | u16 | Position among siblings; overflow is a source error in v1 |
-| `node.depth` | u16 | |
-| `node.tok` | u32 | Token that created the node |
-| `node.type` | u32 | Type ID, filled in later |
-| `node.data` | u32 | Symbol, constant, or field offset |
+There is no separate node table. Every operator, name, or constant already has a token, so the tree is stored in
+columns of the token table: `parent`, `lc` and `rc` (children), `lo` and `hi` (first and last token covered), `role`,
+and `ty`. The code order of nodes follows from `hi`, so no node sort is needed.
 
-Nodes are finally ordered by post-order position, so a subtree is one contiguous range. A second index
-sorted by `(depth, position)` drives passes that work level by level.
+### 4.6 Declarations and types
 
-### 4.6 Symbols, scopes, and types
+`kernels/tables.txt` lists every table. The main ones after the tokens:
 
-| Table | Columns |
+| Table | One row per |
 |---|---|
-| `sym` | name, namespace, scope, live start, live end, type, storage class, address |
-| `scope` | parent, first token, end token, function |
-| `type` | kind and qualifiers, child type, extra (array length, parameter list, or struct ID), size, alignment |
-| `member` | struct ID, name, type, offset |
+| `FUNC` | Function body |
+| `DS` | Group of declaration specifiers, such as `static unsigned` |
+| `DCL` | Declarator: variable, function, parameter, member, typedef, or type name |
+| `EXPR` | Whole expression |
 
-Types are interned the same way as names, so two types are identical exactly when their IDs match.
+A type is one 32-bit word: a pointer count in the top bits, plus either a basic type or the token that created an
+array, function, or struct type. Types are not interned. Two mentions of `int[3]` are different words, so type
+comparison beyond basic types is loose, and v1 accepts some mismatches that C forbids.
 
-### 4.7 Instructions
+### 4.7 Machine code
 
-| Column | Type | Notes |
-|---|---|---|
-| `ins.op` | u16 | Machine operation and operand size |
-| `ins.regs` | u16 | Up to three 4-bit registers, plus flags |
-| `ins.imm` | u32 | Immediate, frame offset, or constant index |
-| `ins.target` | u32 | Branch label, symbol, or none |
-| `ins.off` | u32 | Final byte offset, filled by a scan |
+There is no instruction table. Each token has a known piece of code, so one routine runs twice: first to measure,
+then, after a scan has turned lengths into offsets, to write bytes.
 
 ### 4.8 Memory budget
 
@@ -304,7 +294,8 @@ Risks: P2 exceeds 100 ms past roughly 100,000 directives in one TU, and unusual 
 ### 7.1 Brackets and statements
 
 A depth scan and a stable sort match `() [] {}`. Statement and declaration boundaries come from `;`, braces,
-and keywords at each depth. `else` attaches to the nearest unmatched `if` with the same bracket technique.
+and keywords. Nesting of statements, including `else`, is found by one sequential walk per function, with all functions
+in parallel. A single enormous function is therefore slow, but ordinary files are not.
 
 ### 7.2 Expressions
 
@@ -341,12 +332,9 @@ follows a precomputed link outward to the enclosing declaration of the same name
 
 ## 8. Types
 
-Types are assigned to expression nodes from the deepest level upward, one dispatch pair per level.
-Member access is resolved in the same pass, because it needs the type of its left side. Implicit conversions are
-recorded on the parent edge and become instructions later.
-
-Statement nesting does not add levels, because each expression tree is numbered separately. Very deep
-expressions, such as a sum with 10,000 terms, would need 10,000 levels. V1 reports an error past a fixed depth.
+Each whole expression is one work-item, which visits its nodes in evaluation order and assigns types, conversions,
+and constant values. Member access is resolved in the same walk. A conversion is recorded on the operand it applies
+to. This replaces the level-by-level passes planned earlier, and has no depth limit.
 
 ## 9. Code generation
 
@@ -360,17 +348,16 @@ Pareas's register allocator walked each function sequentially and dominated its 
 - `rax rcx rdx r8-r11` are scratch registers within one instruction pattern.
 
 The seven slot registers are preserved across calls under the Windows x64 convention, so temporaries survive
-calls without extra work. Floating-point temporaries use `xmm6` to `xmm15` the same way.
+calls without extra work. Floating-point temporaries travel through the same slots as raw bits.
 
 The output will be roughly like `-O0` code. Later improvements, such as keeping locals in registers, replace this one pass.
 
 ### 9.2 Emission
 
-1. Each node looks up its pattern: instructions placed before, between, and after its children.
-2. A scan over the tree walk assigns instruction positions.
-3. Nodes write their instructions in parallel.
-4. A scan over instruction lengths assigns byte offsets. V1 uses 32-bit branches only, so lengths never depend on distance.
-5. Each instruction encodes its own bytes and resolves its branch target.
+1. A token emits its own code first: branches for `if`, `&&`, `?`, and so on.
+2. Then come the nodes that end at that token, innermost first, and then the back-jumps of loops that end there.
+3. A measuring run gives each token's length, and a scan gives its offset. All branches are 32-bit, so lengths never depend on distance.
+4. The same code runs again and writes bytes. Branch targets are computed from the offsets.
 
 ### 9.3 Windows x64 rules
 
@@ -418,7 +405,6 @@ to it once the preprocessor handles those headers. Until then, v1 ships a few sm
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,
 including writing a PE file from the GPU.
 
-M1 and M2 accept any number of files containing `int name([void]) { return constant; }`. That parser is replaced in M3.
 
 ### Main risks
 
@@ -439,6 +425,9 @@ M1 and M2 accept any number of files containing `int name([void]) { return const
 | Lexer design is right | Python model against Clang | All of about 200,000 tokens match, as qualified in 5.6 |
 | Expression method is right | Against precedence climbing | 50,000 of 50,000 match |
 | Long submissions survive | 126 passes, 5.7 s, one submission | No GPU reset |
+| M3 code is right | Random programs against Clang | 400 of 400 return the same value |
+| M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
+| Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |
 | Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |
 | `printf` can be imported | Looked up DLL exports | Present in `msvcrt.dll`, absent from `ucrtbase.dll` |
 

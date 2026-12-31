@@ -75,5 +75,6 @@ extern "C" {
     pub fn zeKernelCreate(m: Handle, desc: *const KernelDesc, out: *mut Handle) -> u32;
     pub fn zeKernelDestroy(k: Handle) -> u32;
     pub fn zeKernelSetGroupSize(k: Handle, x: u32, y: u32, z: u32) -> u32;
+    pub fn zeKernelSetIndirectAccess(k: Handle, flags: u32) -> u32;
     pub fn zeKernelSetArgumentValue(k: Handle, index: u32, size: usize, value: Ptr) -> u32;
 }

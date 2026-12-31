@@ -1,4 +1,5 @@
 //! Device setup, buffers, and the pass recorder.
+use std::sync::{Mutex, MutexGuard};
 use crate::ze::*;
 use std::{cell::RefCell, collections::HashMap, ffi::CString, fmt, ptr, rc::Rc};
 
@@ -54,6 +55,12 @@ impl Drop for Device {
     }
 }
 
+/// Submissions let kernels follow pointers, so the driver walks every live
+/// allocation of the process, including those of other `Gpu`s. Allocating or
+/// freeing on another thread meanwhile lost the device, so these take turns.
+static MEMORY: Mutex<()> = Mutex::new(());
+fn memory_lock() -> MutexGuard<'static, ()> { MEMORY.lock().unwrap_or_else(|e| e.into_inner()) }
+
 #[derive(Clone)]
 pub struct Gpu(Rc<Device>);
 
@@ -62,15 +69,16 @@ pub struct Buffer { ptr: Handle, len: usize, dev: Rc<Device> }
 
 impl Buffer {
     pub fn len(&self) -> usize { self.len }
+    pub fn address(&self) -> u64 { self.ptr as u64 }
     pub fn is_empty(&self) -> bool { self.len == 0 }
 }
 impl Drop for Buffer {
-    fn drop(&mut self) { unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
+    fn drop(&mut self) { let _lock = memory_lock(); unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
 }
 
 struct Staging { ptr: Handle, dev: Rc<Device> }
 impl Drop for Staging {
-    fn drop(&mut self) { unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
+    fn drop(&mut self) { let _lock = memory_lock(); unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
 }
 
 impl Gpu {
@@ -108,7 +116,11 @@ impl Gpu {
         for m in &self.0.modules {
             let mut k = ptr::null_mut();
             match ze!(zeKernelCreate(*m, &desc, &mut k)) {
-                Ok(()) => { self.0.kernels.borrow_mut().insert(name, k); return Ok(k); }
+                Ok(()) => {
+                    ze!(zeKernelSetIndirectAccess(k, 2))?; // kernels follow device pointers in `Ctx`
+                    self.0.kernels.borrow_mut().insert(name, k);
+                    return Ok(k);
+                }
                 Err(e) => last = e,
             }
         }
@@ -118,6 +130,7 @@ impl Gpu {
     pub fn alloc(&self, len: usize) -> Result<Buffer> {
         let desc = DeviceMemDesc { stype: DEVICE_MEM_DESC, next: ptr::null(), flags: 0, ordinal: 0 };
         let mut p = ptr::null_mut();
+        let _lock = memory_lock();
         ze!(zeMemAllocDevice(self.0.ctx, &desc, len.max(1) * 4, 64, self.0.dev, &mut p))?;
         Ok(Buffer { ptr: p, len, dev: self.0.clone() })
     }
@@ -125,6 +138,7 @@ impl Gpu {
     fn staging(&self, len: usize) -> Result<Staging> {
         let desc = HostMemDesc { stype: HOST_MEM_DESC, next: ptr::null(), flags: 0 };
         let mut p = ptr::null_mut();
+        let _lock = memory_lock();
         ze!(zeMemAllocHost(self.0.ctx, &desc, len * 4, 64, &mut p))?;
         Ok(Staging { ptr: p, dev: self.0.clone() })
     }
@@ -285,6 +299,7 @@ impl Commands {
     pub fn run(&self) -> Result<()> {
         let q = self.0.gpu.0.queue;
         let mut list = self.0.list;
+        let _lock = memory_lock();
         ze!(zeCommandQueueExecuteCommandLists(q, 1, &mut list, ptr::null_mut()))?;
         ze!(zeCommandQueueSynchronize(q, u64::MAX))
     }

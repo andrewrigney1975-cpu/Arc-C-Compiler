@@ -1,21 +1,14 @@
 //! Records the compiler pipeline. The host knows table sizes and pass order,
 //! but nothing about C: all decisions are made by the kernels.
-use crate::{gpu::*, pipe::Pipe};
+use crate::{gpu::*, pipe::Pipe, prims::Sort};
 
-// Must match kernels/program.h.
-const FILE: u32 = 0;
-const SRC: u32 = 1;
-const CHUNK: u32 = 2;
-const REGION: u32 = 3;
-const TOK: u32 = 4;
-const FUNC: u32 = 5;
-const INS: u32 = 6;
-const CODE: u32 = 7;
-const OUT: u32 = 8;
-const DIAG: u32 = 9;
-const RAW: u32 = 10;
-const RCHUNK: u32 = 11;
-const NAME: u32 = 12;
+/// Slots and tables generated from `kernels/tables.txt`.
+#[allow(dead_code)]
+mod tables {
+    include!(concat!(env!("OUT_DIR"), "/tables.rs"));
+}
+use tables::*;
+
 const CHUNK_BYTES: usize = 256;
 
 /// Largest input; positions are 32-bit and the design targets 64 MiB.
@@ -60,10 +53,20 @@ impl Input {
         for (slot, n) in [
             (FILE, files), (RAW, bytes), (SRC, bytes), (RCHUNK, chunks), (CHUNK, chunks),
             (REGION, chunks.div_ceil(CHUNK_BYTES)), (TOK, tokens), (NAME, (2 * tokens).next_power_of_two()),
-            (FUNC, bytes / 32 + 16), (INS, bytes / 16 + 64), (CODE, bytes / 4 + 256), (OUT, bytes / 4 + 4096),
-            (DIAG, self.names.len() + 96 * (files + 1)),
+            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2),
+            (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 128 * (files + 1)),
+            (TMP, u32::MAX as usize), (LINK, 8),
         ] { caps[slot as usize] = n as u32; }
+        Self::derive(&mut caps);
         caps
+    }
+
+    /// Capacities that follow from others.
+    fn derive(caps: &mut [u32; SLOTS]) {
+        let at = |s: u32| caps[s as usize] as usize;
+        let tree = |n: usize| n / 15 + 16;
+        let (hist, t1, t2) = (Sort::hist_len(at(BRK).max(at(DCL))), tree(at(TOK)), tree(at(DCL)));
+        for (slot, n) in [(HIST, hist), (TREE, t1), (TREE2, t2)] { caps[slot as usize] = n as u32; }
     }
 
     fn pipe(&self, gpu: &Gpu, caps: &[u32; SLOTS]) -> Result<Pipe> {
@@ -79,19 +82,6 @@ impl Input {
 
 /// Raw bytes to tokens (docs/DESIGN.md, section 5).
 fn lex(p: &mut Pipe) -> Result<()> {
-    p.tables(RCHUNK, 4, "raw_first")?;
-    p.tables(RAW, 1, "src mark")?;
-    p.tables(FILE, 4, "file_off")?;
-    p.tables(CHUNK, 8, "func")?;
-    p.tables(CHUNK, 4, "starts")?;
-    p.tables(CHUNK, 1, "entry skip")?;
-    p.tables(REGION, 8, "region")?;
-    p.tables(TOK, 1, "kind")?;
-    p.tables(TOK, 2, "len")?;
-    p.tables(TOK, 4, "pos val")?;
-    p.tables(NAME, 4, "name_tok")?;
-    p.tables(NAME, 1, "name_kind")?;
-
     p.one("splice_counts", "st")?;
     p.run(RCHUNK, "splice_count", "st raw raw_first")?;
     p.scan(RCHUNK, SRC, "raw_first", "raw_first")?;
@@ -138,6 +128,7 @@ impl Compiler {
         let input = Input::new(sources);
         let (_, tokens) = run_growing(&mut input.guess(), |caps| {
             let mut p = input.pipe(&self.gpu, caps)?;
+            p.allocate(TABLES)?;
             lex(&mut p)?;
             let (s, d) = p.finish()?;
             let n = if s.state == State::Ok { s.count[TOK as usize] as usize } else { 0 };
@@ -154,42 +145,21 @@ impl Compiler {
     }
 
     fn attempt(&self, input: &Input, caps: &[u32; SLOTS]) -> Result<(Status, Outcome)> {
-        let mut pipe = input.pipe(&self.gpu, caps)?;
+        let mut caps = *caps;
+        Input::derive(&mut caps);
+        let mut pipe = input.pipe(&self.gpu, &caps)?;
         let p = &mut pipe;
-        p.add("link", self.gpu.alloc(4)?);
-        p.tables(FILE, 8, "file_err")?;
-        p.tables(FILE, 4, "line line_start raw_pos")?;
-        p.tables(DIAG, 1, "diag")?;
+        p.allocate(TABLES)?;
         p.one("link_init", "link")?;
         p.run(FILE, "diag_init", "st file_err line line_start raw_pos")?;
         lex(p)?;
-
-        p.tables(TOK, 4, "size is_func this")?;
-        p.tables(TOK, 2, "fail")?;
-        p.tables(FUNC, 4, "func_tok func_value")?;
-        p.tables(NAME, 4, "name_def")?;
-        p.run(TOK, "parse_match", "st src kind pos len size is_func fail this")?;
-        p.run(TOK, "parse_check", "st kind pos file_off size fail file_err link")?;
-        p.compact(TOK, FUNC, "this", "is_func", "func_tok")?;
-        p.run(NAME, "name_clear", "st name_def")?;
-        p.run(FUNC, "func_first", "st val func_tok name_def")?;
-        p.run(FUNC, "func_values", "st src kind pos len val file_off func_tok size name_def func_value file_err link")?;
-
-        p.tables(INS, 2, "op")?;
-        p.tables(INS, 4, "imm target off")?;
-        p.tables(OUT, 1, "out")?;
-        p.one("gen_size", "st 0 link")?;
-        p.recheck();
-        p.run(INS, "gen_ins", "st link func_value op imm target off")?;
-        p.scan(INS, CODE, "off", "off")?;
-        p.one("pe_size", "st")?;
-        p.run(OUT, "pe_clear", "st out")?;
-        p.recheck();
-        p.one("pe_headers", "st out")?;
-        p.run(INS, "encode", "st op imm target off out")?;
-
+        syntax(p)?;
+        for phase in 0..2 { declarations(p, phase)?; }
+        resolve_types(p)?;
+        expressions(p)?;
+        generate(p)?;
         p.run_custom("diag_size", "diag_lines", "st raw raw_first raw_off file_err line line_start raw_pos")?;
-        p.one("diag_text", "st names name_off name_len raw_off file_err line line_start raw_pos link diag")?;
+        p.one("diag_text", "ctx")?;
 
         let (mut status, d) = pipe.finish()?;
         let count = |slot: u32| status.count[slot as usize] as usize;
@@ -204,4 +174,106 @@ impl Compiler {
         };
         Ok((status, result))
     }
+}
+
+/// Stops the pipeline here if any pass so far reported a source error.
+fn checkpoint(p: &mut Pipe, last: bool) -> Result<()> {
+    p.one("checkpoint", if last { "ctx 1" } else { "ctx 0" })?;
+    p.recheck();
+    Ok(())
+}
+
+/// Builds the tree used by nearest-smaller-value searches.
+fn tree(p: &mut Pipe, slot: u32, source: u32) -> Result<()> {
+    for level in 1..=6 { p.run_scaled(slot, 4 * level, "tree_build", &format!("ctx {}", level | source << 4))?; }
+    Ok(())
+}
+
+/// Brackets and statement structure.
+fn syntax(p: &mut Pipe) -> Result<()> {
+    p.pass(TOK, "br_flag", 0)?;
+    p.scan(TOK, TMP, "t0", "depth")?;
+    p.compact(TOK, BRK, "t2", "t1", "br_tok")?;
+    p.pass(TOK, "br_depth", 0)?;
+    p.pass(BRK, "br_key", 0)?;
+    p.sort(BRK, HIST, TMP, "br_key", "br_tok", 16)?;
+    p.pass(BRK, "br_pair", 0)?;
+    checkpoint(p, false)?;
+    tree(p, TOK, 0)?;
+    p.pass(TOK, "find_enclosing", 0)?;
+    p.pass(TOK, "brace_kinds", 0)?;
+    p.scan(TOK, TMP, "t1", "fn")?;
+    p.compact(TOK, FUNC, "t2", "t1", "func_tok")?;
+    checkpoint(p, false)?;
+    p.pass(FUNC, "statements", 0)?;
+    checkpoint(p, false)
+}
+
+/// Finds declarations and builds the symbol table. Phase 1 uses the typedefs found by phase 0.
+fn declarations(p: &mut Pipe, phase: u32) -> Result<()> {
+    p.pass(TOK, "paren_kinds", phase)?;
+    p.pass(TOK, "ds_flag", phase)?;
+    p.compact(TOK, DS, "t2", "t1", "ds_tok")?;
+    p.pass(DS, "ds_walk", phase)?;
+    p.compact(TOK, DCL, "t2", "t3", "dcl_tok")?;
+    checkpoint(p, false)?;
+    p.pass(DCL, "dcl_link", 0)?;
+    p.pass(DCL, "dcl_index", 0)?;
+    p.pass(DCL, "dcl_walk", 0)?;
+    checkpoint(p, false)?;
+    p.pass(DCL, "sy_fill", 0)?;
+    p.sort(DCL, HIST, TMP, "sy_key", "sy_dcl", 32)?;
+    p.pass(NAME, "sy_clear", 0)?;
+    p.pass(DCL, "sy_index", 0)?;
+    tree(p, DCL, 2)?;
+    p.pass(DCL, "sy_links", 0)
+}
+
+fn resolve_types(p: &mut Pipe) -> Result<()> {
+    p.pass(DCL, "sy_check", 0)?;
+    p.pass(TOK, "use_names", 0)?;
+    checkpoint(p, false)?;
+    p.pass(TOK, "canon_records", 0)?;
+    p.pass(DCL, "canon_dcls", 0)?;
+    p.pass(NAME, "link_clear", 0)?;
+    p.pass(DCL, "link_defs", 0)?;
+    p.pass(DCL, "link_uses", 0)?;
+    checkpoint(p, false)
+}
+
+fn expressions(p: &mut Pipe) -> Result<()> {
+    p.pass(TOK, "ex_roles", 0)?;
+    p.scan(TOK, TMP, "t0", "tern")?;
+    p.pass(TOK, "ex_keys", 0)?;
+    p.pass(TOK, "ex_closers", 0)?;
+    checkpoint(p, false)?;
+    tree(p, TOK, 1)?;
+    p.pass(TOK, "ex_tree", 0)?;
+    p.compact(TOK, EXPR, "t2", "t1", "ex_tok")?;
+    p.pass(DCL, "init_vars", 0)?;
+    p.pass(EXPR, "ex_types", 0)?;
+    checkpoint(p, false)
+}
+
+fn generate(p: &mut Pipe) -> Result<()> {
+    p.pass(DCL, "local_size", 0)?;
+    p.scan(DCL, TMP, "dcl_size", "dcl_off")?;
+    p.pass(FUNC, "frames", 0)?;
+    p.pass(DCL, "local_offsets", 0)?;
+    p.pass(FUNC, "param_offsets", 0)?;
+    p.pass(TOK, "quiet_clear", 0)?;
+    p.pass(TOK, "quiet_ranges", 0)?;
+    p.scan(TOK, TMP, "t0", "nocode")?;
+    p.pass(TOK, "quiet", 0)?;
+    p.pass(TOK, "slot_delta", 0)?;
+    p.scan(TOK, TMP, "t1", "sd")?;
+    p.pass(TOK, "frame_needs", 0)?;
+    checkpoint(p, true)?;
+    p.pass(TOK, "gen_code", 0)?;
+    p.scan(TOK, CODE, "t0", "off")?;
+    p.one("image_size", "ctx 0")?;
+    p.pass(OUT, "image_clear", 0)?;
+    p.recheck();
+    p.one("image_headers", "ctx 0")?;
+    p.pass(TOK, "gen_code", 1)
 }

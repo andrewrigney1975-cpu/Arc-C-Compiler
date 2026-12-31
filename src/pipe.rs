@@ -54,13 +54,33 @@ impl Pipe {
     pub fn add(&mut self, name: &'static str, buffer: Buffer) {
         assert!(self.tables.insert(name, buffer).is_none(), "table {name} exists");
     }
-    /// Allocates tables with `width` bytes for each item of `slot`.
-    pub fn tables(&mut self, slot: u32, width: usize, names: &'static str) -> Result<()> {
-        for name in names.split_whitespace() {
-            let b = self.gpu.alloc_bytes(self.cap(slot) * width)?;
-            self.add(name, b);
+    /// Allocates every table in `kernels/tables.txt` that was not added already,
+    /// then builds the pointer struct passed to kernels as `ctx`.
+    pub fn allocate(&mut self, list: &'static [(&'static str, u32, usize)]) -> Result<()> {
+        let mut ptrs = vec![self.st.buf.address()];
+        for &(name, slot, width) in list {
+            if !self.tables.contains_key(name) {
+                let b = self.gpu.alloc_bytes(self.cap(slot) * width)?;
+                self.add(name, b);
+            }
+            ptrs.push(self.tables[name].address());
         }
+        let words: Vec<u32> = ptrs.iter().flat_map(|p| [*p as u32, (*p >> 32) as u32]).collect();
+        let ctx = self.gpu.upload(&words)?;
+        self.add("ctx", ctx);
         Ok(())
+    }
+
+    /// `run` for kernels written with the PASS macro.
+    pub fn pass(&mut self, slot: u32, kernel: &'static str, arg: u32) -> Result<()> {
+        self.run(slot, kernel, &format!("ctx {arg}"))
+    }
+
+    /// Like `run`, but with one work-item per 2^shift items.
+    pub fn run_scaled(&mut self, slot: u32, shift: u32, kernel: &'static str, args: &str) -> Result<()> {
+        let (i, pass) = (self.next_size(), self.rec.passes());
+        self.rec.single("size_pass", crate::args![&self.st.buf, pass, slot, WG << shift, slot, &self.sizes, i as u32])?;
+        self.launch(i, kernel, args)
     }
 
     /// Runs a kernel as one work-item. The kernel must check the state itself.

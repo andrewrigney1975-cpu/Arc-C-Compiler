@@ -1,24 +1,11 @@
-// Tables of the program being compiled. Slots must match src/compile.rs.
+// The program being compiled: tables, token kinds, and shared helpers.
 #include "common.h"
-
-#define S_FILE 0    // source files
-#define S_SRC 1     // source bytes
-#define S_CHUNK 2   // CHUNK-byte pieces of source
-#define S_REGION 3  // CHUNK-chunk pieces of source
-#define S_TOK 4     // tokens
-#define S_FUNC 5    // functions
-#define S_INS 6     // machine instructions
-#define S_CODE 7    // machine code bytes
-#define S_OUT 8     // executable bytes
-#define S_DIAG 9    // diagnostic text bytes
-#define S_RAW 10    // source bytes before splicing
-#define S_RCHUNK 11 // CHUNK-byte pieces of raw source
-#define S_NAME 12   // slots of the name table (a power of two)
-
-#define NONE 0xffffffff
+#include "tables.h"
+#include "errors.h"
 
 #define STATE_SOURCE_ERROR 1
 #define CHUNK 256
+#define NONE 0xffffffff
 
 // Token kinds. A one-character operator is its own ASCII code, and `X=` is X | 0x80.
 #define T_ID 1
@@ -38,6 +25,10 @@
 #define T_OROR 0x88
 #define T_ARROW 0x89
 #define T_HASHHASH 0x8a
+#define T_EQ ('=' | 0x80)
+#define T_NE ('!' | 0x80)
+#define T_LE ('<' | 0x80)
+#define T_GE ('>' | 0x80)
 #define T_REST 0xff // byte marks only: continues the current token
 
 // Keywords use letters, which are never operator codes. The order matches the
@@ -53,24 +44,32 @@ enum {
     K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
 };
 
-// Error codes, turned into text by diag.cl.
-#define E_INT 1
-#define E_NAME 2
-#define E_LPAREN 3
-#define E_RPAREN 4
-#define E_LBRACE 5
-#define E_RETURN 6
-#define E_CONST 7
-#define E_SEMI 8
-#define E_RBRACE 9
-#define E_RANGE 10
-#define E_NO_MAIN 11
-#define E_REDEFINED 12
-
-// Words of the `link` buffer.
+// Words of the `link` table.
 #define L_ERRORS 0
-#define L_MAIN 2
-#define L_ERROR 3
+#define L_MAIN 2  // DCL row of main
+#define L_ERROR 3 // error without a location
+
+// ---- Pass definitions --------------------------------------------------------
+// PASS(name, slot) { body } runs the body for each row `i` of `slot`.
+// ONCE(name) { body } runs the body as one work-item. Both do nothing after an
+// error. `arg` is a number chosen by the host.
+#define PASS(name, slot) \
+    static void name##_item(const Ctx *c, uint i, uint arg); \
+    GROUP_KERNEL name(global const Ctx *C, uint arg) { \
+        Ctx c = *C; \
+        uint i = get_global_id(0); \
+        if (i < COUNT(c.st, slot)) name##_item(&c, i, arg); \
+    } \
+    static void name##_item(const Ctx *c, uint i, uint arg)
+#define ONCE(name) \
+    static void name##_once(const Ctx *c, uint arg); \
+    kernel void name(global const Ctx *C, uint arg) { \
+        Ctx c = *C; \
+        if (c.st[ST_STATE] == STATE_OK) name##_once(&c, arg); \
+    } \
+    static void name##_once(const Ctx *c, uint arg)
+
+#define ATOMIC(p) ((volatile global uint *)&(p))
 
 inline uint item(void) { return get_global_id(0); }
 
@@ -82,6 +81,14 @@ inline uint file_of(global const uint *file_off, uint files, uint pos) {
         if (file_off[mid] <= pos) lo = mid; else hi = mid;
     }
     return lo;
+}
+
+// Reports an error at token t. Each file keeps only its earliest error.
+static void fail(const Ctx *c, uint t, uint code) {
+    uint at = c->pos[t], f = file_of(c->file_off, COUNT(c->st, S_FILE), at);
+    if (c->kind[t] == T_EOF) at--; // the newline added after the last line
+    atom_min((volatile global ulong *)&c->file_err[f], (ulong)at << 32 | code);
+    atomic_inc(ATOMIC(c->link[L_ERRORS]));
 }
 
 inline bool text_is(global const uchar *src, uint pos, uint len, constant const char *s) {
@@ -103,3 +110,245 @@ inline bool same_text(global const uchar *src, uint a, uint b, uint len) {
     for (uint i = 0; i < len; i++) if (src[a + i] != src[b + i]) return false;
     return true;
 }
+
+// ---- Nearest smaller value ---------------------------------------------------
+// A tree of minimums with 16 children per node, over a key array of n items.
+// Level 1 starts at tree[0]; each level is laid out for `cap` items.
+typedef struct { global const uint *key; global const uint *tree; uint n, cap; } Mins;
+
+inline uint tree_level(uint cap, uint level) {
+    uint at = 0;
+    for (uint l = 1; l < level; l++) at += (cap >> (4 * l)) + 1;
+    return at;
+}
+inline uint min_at(const Mins *m, uint level, uint i) {
+    if (level == 0) return i < m->n ? m->key[i] : NONE;
+    return i <= (m->n - 1) >> (4 * level) ? m->tree[tree_level(m->cap, level) + i] : NONE;
+}
+
+// Nearest j < i with key[j] < limit, or NONE.
+static uint smaller_left(const Mins *m, uint i, uint limit) {
+    for (uint level = 0;; level++, i >>= 4) {
+        for (uint j = i; j > (i & ~15u);) {
+            j--;
+            if (min_at(m, level, j) >= limit) continue;
+            while (level) {
+                level--;
+                j = j * 16 + 15;
+                while (min_at(m, level, j) >= limit) j--;
+            }
+            return j;
+        }
+        if (i < 16) return NONE;
+    }
+}
+
+// Nearest j > i with key[j] < limit, or NONE.
+static uint smaller_right(const Mins *m, uint i, uint limit) {
+    for (uint level = 0;; level++, i >>= 4) {
+        uint last = (m->n - 1) >> (4 * level);
+        for (uint j = i + 1; j <= (i | 15) && j <= last; j++) {
+            if (min_at(m, level, j) >= limit) continue;
+            while (level) {
+                level--;
+                j = j * 16;
+                while (min_at(m, level, j) >= limit) j++;
+            }
+            return j;
+        }
+        if ((i | 15) >= last) return NONE;
+    }
+}
+
+inline Mins token_mins(const Ctx *c, global const uint *key) {
+    Mins m = {key, c->tree, COUNT(c->st, S_TOK), c->st[ST_CAP + S_TOK]};
+    return m;
+}
+
+// ---- Syntax ------------------------------------------------------------------
+
+// Brace kinds (bk)
+enum { B_NONE, B_BLOCK, B_FUNC, B_STRUCT, B_ENUM, B_INIT };
+// Parenthesis kinds (pk)
+enum { P_NONE, P_CTRL, P_TYPE, P_PARAMS, P_GROUP, P_DECL };
+
+inline bool is_open(uint k) { return k == '(' || k == '[' || k == '{'; }
+inline bool is_close(uint k) { return k == ')' || k == ']' || k == '}'; }
+
+inline bool is_type_word(uint k) {
+    switch (k) {
+        case K_VOID: case K_CHAR: case K_SHORT: case K_INT: case K_LONG: case K_FLOAT: case K_DOUBLE:
+        case K_SIGNED: case K_UNSIGNED: case K_BOOL: case K_COMPLEX: case K_IMAGINARY:
+        case K_STRUCT: case K_UNION: case K_ENUM: return true;
+    }
+    return false;
+}
+inline bool is_qualifier(uint k) { return k == K_CONST || k == K_VOLATILE || k == K_RESTRICT; }
+inline bool is_storage(uint k) {
+    return k == K_TYPEDEF || k == K_EXTERN || k == K_STATIC || k == K_AUTO || k == K_REGISTER || k == K_INLINE;
+}
+inline bool is_decl_word(uint k) { return is_type_word(k) || is_qualifier(k) || is_storage(k); }
+
+// ---- Types -------------------------------------------------------------------
+// A type is a 32-bit word: the top 4 bits count pointer levels, the rest is a
+// basic type or TY_REC + the token that built the array, function, or struct.
+enum {
+    TY_VOID, TY_BOOL, TY_CHAR, TY_UCHAR, TY_SHORT, TY_USHORT, TY_INT, TY_UINT, TY_LONG, TY_ULONG,
+    TY_LLONG, TY_ULLONG, TY_FLOAT, TY_DOUBLE, TY_LDOUBLE, TY_NONE, TY_REC = 32
+};
+#define PTR (1u << 28)
+#define TY_ID(t) ((t) & (PTR - 1))
+#define IS_PTR(t) ((t) >= PTR)
+#define UNKNOWN 0xffffffff
+enum { R_NOTHING, R_ALIAS, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind
+
+inline bool is_int(uint t) { return t >= TY_BOOL && t <= TY_ULLONG; }
+inline bool is_float(uint t) { return t >= TY_FLOAT && t <= TY_LDOUBLE; }
+inline bool is_arith(uint t) { return t >= TY_BOOL && t <= TY_LDOUBLE; }
+inline bool is_scalar(uint t) { return is_arith(t) || IS_PTR(t); }
+inline bool is_unsigned(uint t) { return IS_PTR(t) || t == TY_BOOL || (is_int(t) && t >= TY_UCHAR && (t & 1)); }
+inline uint rec_kind(const Ctx *c, uint t) { return t < PTR && t >= TY_REC ? c->ty_kind[t - TY_REC] : R_NOTHING; }
+inline bool is_struct(const Ctx *c, uint t) { uint k = rec_kind(c, t); return k == R_STRUCT || k == R_UNION; }
+
+inline uint basic_size(uint t) {
+    switch (t) {
+        case TY_BOOL: case TY_CHAR: case TY_UCHAR: return 1;
+        case TY_SHORT: case TY_USHORT: return 2;
+        case TY_INT: case TY_UINT: case TY_LONG: case TY_ULONG: case TY_FLOAT: return 4;
+        case TY_VOID: return 1; // for pointer arithmetic, as Clang does
+    }
+    return 8;
+}
+
+// Size in bytes, or UNKNOWN for incomplete types.
+static uint size_of(const Ctx *c, uint t) {
+    uint count = 1;
+    for (;;) {
+        if (IS_PTR(t)) return count * 8;
+        if (t < TY_REC) return count * basic_size(t);
+        uint rec = t - TY_REC, n = c->ty_n[rec];
+        switch (c->ty_kind[rec]) {
+            case R_FUNC: return 1;
+            case R_STRUCT: case R_UNION: return n == UNKNOWN ? UNKNOWN : count * n;
+            case R_ARRAY:
+                if (n == UNKNOWN) return UNKNOWN;
+                count *= n;
+                t = c->ty_child[rec];
+                break;
+            default: return UNKNOWN;
+        }
+    }
+}
+
+// The type `*p` has; TY_NONE if p is not a pointer or array.
+inline uint pointee(const Ctx *c, uint t) {
+    if (IS_PTR(t)) return t - PTR;
+    return rec_kind(c, t) == R_ARRAY ? c->ty_child[t - TY_REC] : TY_NONE;
+}
+
+// ---- Declarations ------------------------------------------------------------
+
+// ds_flags
+#define DF_TYPEDEF 1
+#define DF_EXTERN 2
+#define DF_STATIC 4
+#define DF_FILE 8    // at file scope
+#define DF_PARAM 16
+#define DF_MEMBER 32
+#define DF_ABSTRACT 64 // type name in a cast or sizeof
+enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT }; // dcl_kind
+
+// The declaration of `name` visible at token t, as a DCL row, or NONE.
+static uint lookup(const Ctx *c, uint name, uint t) {
+    uint lo = c->name_lo[name];
+    if (lo == NONE) return NONE;
+    uint a = lo, b = c->name_hi[name]; // last row declared before t
+    while (a < b) {
+        uint mid = (a + b) / 2;
+        if (c->dcl_name[c->sy_dcl[mid]] < t) a = mid + 1; else b = mid;
+    }
+    if (a == lo) return NONE;
+    for (uint j = a - 1; j != NONE && j >= lo; j = c->sy_link[j])
+        if (~c->sy_inv[j] > t) return c->sy_dcl[j];
+    return NONE;
+}
+
+inline uint decl_flags(const Ctx *c, uint d) { return c->dcl_ds[d] == NONE ? 0 : c->ds_flags[c->dcl_ds[d]]; }
+// True for variables that live in the image rather than in a frame.
+inline bool has_storage(const Ctx *c, uint d) {
+    return c->dcl_kind[d] == D_VAR && (c->enc[c->dcl_tok[d]] == NONE || (decl_flags(c, d) & (DF_STATIC | DF_EXTERN)));
+}
+
+// Walks the parameters of the function type whose '(' is token p.
+typedef struct { uint tok; bool unprototyped, variadic; } Params;
+
+inline Params params_begin(const Ctx *c, uint p) {
+    Params q = {p + 1, false, false};
+    if (c->kind[p + 1] == ')') { q.unprototyped = true; q.tok = NONE; }
+    else if (c->kind[p + 1] == K_VOID && c->kind[p + 2] == ')') q.tok = NONE;
+    return q;
+}
+// Returns the DCL row of the next parameter, or NONE at the end.
+static uint params_next(const Ctx *c, Params *q) {
+    if (q->tok == NONE) return NONE;
+    if (c->kind[q->tok] == T_ELLIPSIS) { q->variadic = true; q->tok = NONE; return NONE; }
+    uint d = c->t2x[c->ds_end[c->t2x[q->tok]]], end = c->dcl_end[d];
+    q->tok = c->kind[end] == ',' ? end + 1 : NONE;
+    return d;
+}
+
+// ---- Expressions -------------------------------------------------------------
+
+enum { // role
+    N_NONE, N_SEP,
+    N_ID, N_NUM, N_STR, N_CHR, N_SIZEOF_TYPE, N_GROUP, N_LITERAL,
+    N_CAST, N_SIZEOF, N_NEG, N_PLUS, N_NOT, N_LNOT, N_DEREF, N_ADDR, N_PREINC, N_PREDEC,
+    N_CALL, N_INDEX, N_DOT, N_ARROW, N_POSTINC, N_POSTDEC,
+    N_BINARY, N_ASSIGN, N_OPASSIGN, N_LAND, N_LOR, N_COND, N_COLON, N_COMMA, N_ARG,
+};
+inline bool is_prefix(uint r) { return r >= N_CAST && r <= N_PREDEC; }
+inline bool is_postfix(uint r) { return r >= N_CALL && r <= N_POSTDEC; }
+inline bool is_infix(uint r) { return r >= N_BINARY; }
+inline bool is_atom(uint r) { return r >= N_ID && r <= N_LITERAL; }
+
+// The operator behind a compound assignment such as `+=`.
+inline uint base_operator(uint k) { return k == T_SHL_EQ ? T_SHL : k == T_SHR_EQ ? T_SHR : k & 0x7f; }
+
+// The innermost node whose last token is p, or NONE.
+static uint innermost(const Ctx *c, uint p) {
+    uint r = c->role[p];
+    if (is_atom(r) && r != N_GROUP && r != N_LITERAL && r != N_SIZEOF_TYPE) return p;
+    if (r == N_POSTINC || r == N_POSTDEC) return p;
+    uint k = c->kind[p];
+    if (k == T_ID && p && (c->role[p - 1] == N_DOT || c->role[p - 1] == N_ARROW)) return p - 1;
+    if (is_close(k)) {
+        uint m = c->match[p], q = c->role[m];
+        if (q == N_GROUP || q == N_CALL || q == N_INDEX) return m;
+        if (k == ')' && m && c->role[m - 1] == N_SIZEOF_TYPE) return m - 1;
+        if (k == '}' && c->kind[m - 1] == ')' && c->role[c->match[m - 1]] == N_LITERAL) return c->match[m - 1];
+    }
+    return NONE;
+}
+
+inline uint strip_groups(const Ctx *c, uint t) {
+    while (t != NONE && c->role[t] == N_GROUP) t = c->rc[t];
+    return t;
+}
+
+inline uint promote(uint t) { return is_int(t) && t < TY_INT ? TY_INT : t; }
+static uint common_type(uint a, uint b) {
+    if (is_float(a) || is_float(b)) return max(is_float(a) ? a : 0, is_float(b) ? b : 0);
+    a = promote(a);
+    b = promote(b);
+    if ((a & 1) == (b & 1)) return max(a, b);
+    uint u = a & 1 ? a : b, s = a & 1 ? b : a;
+    if (u > s) return u;
+    return basic_size(s) > basic_size(u) ? s : s + 1;
+}
+
+// The type of node t once used as a value: arrays and functions become pointers.
+static uint value_type(const Ctx *c, uint t) {
+    uint ty = c->ty[t], k = rec_kind(c, ty);
+    return k == R_ARRAY ? c->ty_child[ty - TY_REC] + PTR : k == R_FUNC ? ty + PTR : ty;
+}
+

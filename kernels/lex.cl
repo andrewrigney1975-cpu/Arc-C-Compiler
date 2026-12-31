@@ -225,7 +225,7 @@ GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global co
 // Which slot a colliding name gets depends on timing, so IDs may be compared
 // for equality but must never influence output.
 
-constant char keywords[37][12] = {
+constant char keyword_list[37][12] = {
     "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
     "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
@@ -269,7 +269,7 @@ GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, globa
     if (t == NONE) return;
     if (len[t] <= 10)
         for (uint k = 0; k < 37; k++)
-            if (text_is(src, pos[t], len[t], keywords[k])) found = KW(k);
+            if (text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
     name_kind[s] = found;
 }
 

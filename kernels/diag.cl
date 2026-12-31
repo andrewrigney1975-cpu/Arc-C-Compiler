@@ -52,41 +52,41 @@ inline void put_uint(Text *t, uint v) {
     for (; scale; scale /= 10) put_char(t, '0' + v / scale % 10);
 }
 
-inline void put_error(Text *t, uint code) {
-    put_text(t, "error: ");
+// Writes a message, replacing '%' with the text of the token at source position `at`.
+inline void put_error(Text *t, global const uint *st, global const uchar *src, global const uchar *kind,
+                      global const uint *pos, global const ushort *len, uint code, uint at) {
+    constant const char *s = "";
     switch (code) {
-        case E_INT: put_text(t, "expected 'int'"); break;
-        case E_NAME: put_text(t, "expected a function name"); break;
-        case E_LPAREN: put_text(t, "expected '('"); break;
-        case E_RPAREN: put_text(t, "expected ')'"); break;
-        case E_LBRACE: put_text(t, "expected '{'"); break;
-        case E_RETURN: put_text(t, "expected 'return'"); break;
-        case E_CONST: put_text(t, "expected an integer constant"); break;
-        case E_SEMI: put_text(t, "expected ';'"); break;
-        case E_RBRACE: put_text(t, "expected '}'"); break;
-        case E_RANGE: put_text(t, "integer constant is too large"); break;
-        case E_NO_MAIN: put_text(t, "undefined symbol 'main'"); break;
-        case E_REDEFINED: put_text(t, "redefinition of a function"); break;
+#define X(c, text) case c: s = text; break;
+        ERRORS(X)
+#undef X
+    }
+    put_text(t, "error: ");
+    for (; *s; s++) {
+        if (*s != '%') { put_char(t, *s); continue; }
+        uint a = 0, b = COUNT(st, S_TOK); // first token at or after `at`
+        while (a < b) { uint mid = (a + b) / 2; if (pos[mid] < at) a = mid + 1; else b = mid; }
+        if (a == COUNT(st, S_TOK) || kind[a] == T_EOF) put_text(t, "end of file");
+        else for (uint i = 0; i < min((uint)len[a], 40u); i++) put_char(t, src[pos[a] + i]);
     }
     put_char(t, '\n');
 }
 
-kernel void diag_text(global uint *st, global const uchar *names, global const uint *name_off,
-                      global const uint *name_len, global const uint *raw_off, global const ulong *file_err,
-                      global const uint *line, global const uint *line_start, global const uint *raw_pos, global const uint *link,
-                      global uchar *out) {
-    if (st[ST_STATE] != STATE_SOURCE_ERROR) return;
-    Text t = {out, 0, st[ST_CAP + S_DIAG]};
-    for (uint f = 0; f < COUNT(st, S_FILE); f++) {
-        if (file_err[f] == ULONG_MAX) continue;
-        for (uint i = 0; i < name_len[f]; i++) put_char(&t, names[name_off[f] + i]);
+kernel void diag_text(global const Ctx *C) {
+    Ctx c = *C;
+    if (c.st[ST_STATE] != STATE_SOURCE_ERROR) return;
+    Text t = {c.diag, 0, c.st[ST_CAP + S_DIAG]};
+    for (uint f = 0; f < COUNT(c.st, S_FILE); f++) {
+        if (c.file_err[f] == ULONG_MAX) continue;
+        uint at = c.file_err[f] >> 32;
+        for (uint i = 0; i < c.name_len[f]; i++) put_char(&t, c.names[c.name_off[f] + i]);
         put_char(&t, ':');
-        put_uint(&t, line[f] + 1);
+        put_uint(&t, c.line[f] + 1);
         put_char(&t, ':');
-        put_uint(&t, raw_pos[f] - max(line_start[f], raw_off[f]) + 1);
+        put_uint(&t, c.raw_pos[f] - max(c.line_start[f], c.raw_off[f]) + 1);
         put_text(&t, ": ");
-        put_error(&t, (uint)file_err[f]);
+        put_error(&t, c.st, c.src, c.kind, c.pos, c.len, (uint)c.file_err[f], at);
     }
-    if (link[L_ERROR]) put_error(&t, link[L_ERROR]);
-    COUNT(st, S_DIAG) = t.n;
+    if (c.link[L_ERROR]) put_error(&t, c.st, c.src, c.kind, c.pos, c.len, c.link[L_ERROR], 0);
+    COUNT(c.st, S_DIAG) = t.n;
 }
