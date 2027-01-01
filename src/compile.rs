@@ -169,7 +169,7 @@ impl Input {
             (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
-            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16),
+            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -416,7 +416,7 @@ fn compile_passes(p: &mut Pipe, std: Std) -> Result<()> {
     syntax(p)?;
     for phase in 0..2 { declarations(p, phase)?; }
     resolve_types(p)?;
-    expressions(p)?;
+    expressions(p, std == Std::C23)?;
     generate(p)
 }
 
@@ -502,9 +502,11 @@ fn resolve_types(p: &mut Pipe) -> Result<()> {
 }
 
 /// Rounds allowed for sizes that depend on other sizes. Must match kernels/sizes.cl.
+/// C23 has more, as each `auto` may need the one before it.
 const ROUNDS: u32 = 24;
+const ROUNDS_C23: u32 = 64;
 
-fn expressions(p: &mut Pipe) -> Result<()> {
+fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     p.pass(TOK, "ex_roles", 0)?;
     p.scan(TOK, TMP, "t0", "tern")?;
     p.pass(TOK, "ex_keys", 0)?;
@@ -519,7 +521,15 @@ fn expressions(p: &mut Pipe) -> Result<()> {
     p.compact(TOK, REC, "t2", "t1", "rec_tok")?;
     p.pass(DCL, "rec_clear", 0)?;
     p.pass(REC, "rec_init", 0)?;
-    for round in 1..=ROUNDS { p.pass(REC, "resolve", round)?; }
+    if c23 {
+        p.pass(DCL, "late_flag", 0)?;
+        p.compact(DCL, LATE, "t_bss", "t_data", "late_dcl")?;
+        p.pass(LATE, "late_init", 0)?;
+    }
+    for round in 1..=if c23 { ROUNDS_C23 } else { ROUNDS } {
+        p.pass(REC, "resolve", round)?;
+        if c23 { p.pass(LATE, "late_types", round)?; }
+    }
     checkpoint(p, false)?;
     p.pass(EXPR, "ex_types", 0)?;
     p.pass(DCL, "alignments", 0)?;

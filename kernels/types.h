@@ -96,7 +96,7 @@ static bool take_address(constant Ctx *c, uint t) {
 }
 
 // 0 or `(void *)0`
-static bool null_constant(constant Ctx *c, uint t) { return is_num(c, t) && c->cval[t] == 0 && (is_int(c->ty[t]) || (c->ty[t] == PTR + TY_VOID && !c->qual[t])); }
+static bool null_constant(constant Ctx *c, uint t) { return is_num(c, t) && c->cval[t] == 0 && (is_int(c->ty[t]) || (c->ty[t] == PTR + TY_VOID && !(c->qual[t] & ~Q_NULLPTR))); }
 
 // Requests that t's value be converted to `to`.
 static void convert(constant Ctx *c, uint t, uint to, uint at) {
@@ -260,6 +260,12 @@ static void type_node(constant Ctx *c, uint t) {
     uint a = l == NONE ? TY_NONE : value_type(c, l), b = x == NONE ? TY_NONE : value_type(c, x);
     switch (r) {
         case N_NUM: {
+            if (k == K_NULLPTR) {
+                c->ty[t] = PTR + TY_VOID;
+                c->qual[t] = Q_NULLPTR;
+                set_const(c, t, 0);
+                return;
+            }
             c->ty[t] = c->num_ty[t];
             set_const(c, t, c->num_val[t]);
             return;

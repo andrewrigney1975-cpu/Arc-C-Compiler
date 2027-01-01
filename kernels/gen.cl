@@ -423,7 +423,7 @@ static void emit_node(Out *o, uint t) {
     uint r = c->role[t], k = c->kind[t], ty = c->ty[t], conv = c->conv[t];
     uint s = c->sd[c->lo[t]], l = c->lc[t], x = c->rc[t];
     uint have = value_type(c, t);
-    if (is_num(c, t) && is_arith(ty) && (is_atom(r) || r == N_SIZEOF) && r != N_GROUP && !(r == N_ID && !c->ld[t] && c->dcl_kind[c->use[t]] == D_VAR)) { // not `&x` of a constexpr x
+    if (is_num(c, t) && (is_arith(ty) || k == K_NULLPTR) && (is_atom(r) || r == N_SIZEOF) && r != N_GROUP && !(r == N_ID && !c->ld[t] && c->dcl_kind[c->use[t]] == D_VAR)) { // not `&x` of a constexpr x
         uint reg = s < 7 ? slot_reg[s] : RAX;
         load_imm(o, reg, c->cval[t]); // already converted if the target is an integer
         if (s >= 7) put(o, s, RAX);
@@ -728,7 +728,7 @@ PASS(quiet_ranges, S_TOK) {
     else if (k == '[' && (c->isdecl[i] || c->role[i] == N_SEP)) { from = i; to = c->match[i]; }
     else if (k == '(' && (c->pk[i] == P_TYPE || c->pk[i] == P_PARAMS)) { from = i + (c->role[i] != N_NONE); to = c->match[i]; } // a cast's node is its '('
     else if (k == '{' && (c->bk[i] == B_STRUCT || c->bk[i] == B_ENUM)) { from = i; to = c->match[i]; }
-    else if (k == K_STATIC_ASSERT || k == K_ALIGNAS) { from = i; to = c->match[i + 1]; }
+    else if (k == K_STATIC_ASSERT || k == K_ALIGNAS || k == K_TYPEOF || k == K_TYPEOF_UNQUAL) { from = i; to = c->match[i + 1]; }
     else if (k == K_CASE) { from = i; to = c->up[i]; }
     else if (c->role[i] == N_GROUP && c->pk[i] == P_GENERIC) { // all but the chosen expression
         from = i + 1;

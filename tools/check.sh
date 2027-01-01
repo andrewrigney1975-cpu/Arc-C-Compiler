@@ -15,6 +15,8 @@ rm -rf target/generic && python tools/genericfuzz.py target/generic 20 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe --c11 target/generic/*.c
 rm -rf target/constants && python tools/constfuzz.py target/constants 40 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe target/constants/*.c
+python tools/typefuzz.py target/inferred 40 "${2:-1}"
+python tools/cpu.py target/release/arccc.exe target/inferred/*.c
 cargo test --no-fail-fast
 python tools/fuzz.py target/release/arccc.exe "${1:-200}" "${2:-1}"
 python tools/ppfuzz.py target/release/arccc.exe 60 "${2:-1}"

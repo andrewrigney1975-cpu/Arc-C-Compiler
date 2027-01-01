@@ -45,7 +45,7 @@ enum {
     K_TYPEDEF = KW(28), K_UNION = KW(29), K_UNSIGNED = KW(30), K_VOID = KW(31), K_VOLATILE = KW(32),
     K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
     K_STATIC_ASSERT = KW(37), K_ALIGNAS = KW(38), K_ALIGNOF = KW(39), K_NORETURN = KW(40), K_GENERIC = KW(41), K_TRUE = KW(42), K_FALSE = KW(43),
-    K_CONSTEXPR = KW(45),
+    K_CONSTEXPR = KW(45), K_TYPEOF = KW(46), K_TYPEOF_UNQUAL = KW(47), K_NULLPTR = KW(48),
     K_VA = KW(44), // the address of a function's first variable argument, for <stdarg.h>
 };
 
@@ -210,7 +210,7 @@ inline bool is_type_word(uint k) {
     switch (k) {
         case K_VOID: case K_CHAR: case K_SHORT: case K_INT: case K_LONG: case K_FLOAT: case K_DOUBLE:
         case K_SIGNED: case K_UNSIGNED: case K_BOOL: case K_COMPLEX: case K_IMAGINARY:
-        case K_STRUCT: case K_UNION: case K_ENUM: return true;
+        case K_STRUCT: case K_UNION: case K_ENUM: case K_TYPEOF: case K_TYPEOF_UNQUAL: return true;
     }
     return false;
 }
@@ -231,7 +231,7 @@ enum {
 #define TY_ID(t) ((t) & (PTR - 1))
 #define IS_PTR(t) ((t) >= PTR)
 #define UNKNOWN 0xffffffff
-enum { R_NOTHING, R_ALIAS, R_TAG, R_ENUM, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind; the first four vanish early
+enum { R_NOTHING, R_ALIAS, R_TAG, R_ENUM, R_TYPEOF, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind; the first four vanish early, and R_TYPEOF in the rounds of `resolve`
 
 inline bool is_int(uint t) { return t >= TY_BOOL && t <= TY_ULLONG; }
 inline bool is_float(uint t) { return t >= TY_FLOAT && t <= TY_LDOUBLE; }
@@ -297,6 +297,7 @@ inline uint pointee(constant Ctx *c, uint t) {
 // what it points to; a function, then what it returns. An array counts as its element.
 #define Q_CV 3
 #define Q_LEVEL 3
+#define Q_NULLPTR (4 << Q_LEVEL) // nullptr_t is a `void *` with the mark that otherwise means `signed char`
 inline uint q_shift(uint q, uint levels) { return levels * Q_LEVEL < 32 ? q << levels * Q_LEVEL : 0; }
 
 // ---- Declarations ------------------------------------------------------------
@@ -314,6 +315,7 @@ inline uint q_shift(uint q, uint levels) { return levels * Q_LEVEL < 32 ? q << l
 #define DF_VOLATILE 512
 #define DF_SCHAR 1024 // `signed char`, which otherwise equals char
 #define DF_CONSTEXPR 2048
+#define DF_AUTO 4096 // `auto x = 1`, whose type is that of its value
 enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT, D_TAG }; // dcl_kind
 
 #define TAG 0x80000000u // added to a name to look among struct, union and enum tags
@@ -364,6 +366,16 @@ static uint next_member(constant Ctx *c, uint brace, uint d) {
 inline uint decl_flags(constant Ctx *c, uint d) { return c->dcl_ds[d] == NONE ? 0 : c->ds_flags[c->dcl_ds[d]]; }
 // Is d a constexpr variable with a single value? That is in dcl_off and dcl_bits, as an
 // enumerator's is, and dcl_size has the round in which it became known.
+// Does t depend on a typeof or auto that is not worked out yet?
+static bool is_late(constant Ctx *c, uint t) {
+    for (;;) {
+        t = TY_ID(t);
+        if (t < TY_REC) return false;
+        uint k = c->ty_kind[t - TY_REC];
+        if (k != R_ARRAY && k != R_FUNC) return k == R_TYPEOF;
+        t = c->ty_child[t - TY_REC];
+    }
+}
 inline bool is_named_constant(constant Ctx *c, uint d) { return c->dcl_kind[d] == D_VAR && (decl_flags(c, d) & DF_CONSTEXPR) && is_scalar(c->dcl_type[d]); }
 inline ulong constant_of(constant Ctx *c, uint d) { return (ulong)c->dcl_bits[d] << 32 | c->dcl_off[d]; }
 // True for variables that live in the image rather than in a frame.

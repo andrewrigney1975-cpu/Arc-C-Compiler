@@ -25,7 +25,7 @@ static bool ends_operand(constant Ctx *c, uint t) {
     uint k = c->kind[t];
     if (k == T_ID) return !c->lab[t] && !(t && c->kind[t - 1] == '.' && designator(c, t - 1));
     if (k == ']') return !designator(c, c->match[t]);
-    if (k == T_NUM || k == T_STR || k == T_CHR || k == K_TRUE || k == K_FALSE || k == K_VA) return true;
+    if (k == T_NUM || k == T_STR || k == T_CHR || k == K_TRUE || k == K_FALSE || k == K_NULLPTR || k == K_VA) return true;
     uint m = c->match[t];
     if (k == ')') {
         if (c->pk[m] == P_CTRL) return false;
@@ -53,7 +53,7 @@ static uint role_of(constant Ctx *c, uint t) {
             return p == '.' || p == T_ARROW ? N_NONE : N_ID;
         case K_VA: return N_ID;
         case K_GENERIC: return N_NONE; // its '(' is the node
-        case T_NUM: case K_TRUE: case K_FALSE: return N_NUM;
+        case T_NUM: case K_TRUE: case K_FALSE: case K_NULLPTR: return N_NUM;
         case T_CHR: return N_CHR;
         case T_STR: return p == T_STR ? N_NONE : N_STR; // the first string owns the rest
         case K_SIZEOF: case K_ALIGNOF: {

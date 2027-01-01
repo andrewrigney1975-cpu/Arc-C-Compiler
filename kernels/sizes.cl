@@ -18,7 +18,8 @@ static uint open_array(constant Ctx *c, uint d) { // the '[' of `int a[]`, or NO
 PASS(rec_flag, S_TOK) {
     uint k = c->kind[i], flag = 0, d = NONE;
     c->t2[i] = i;
-    if (k == '[' && c->ty_kind[i] == R_ARRAY && c->ty_n[i] == UNKNOWN && c->kind[i + 1] != ']') {
+    if (c->ty_kind[i] == R_TYPEOF) flag = 1;
+    else if (k == '[' && c->ty_kind[i] == R_ARRAY && c->ty_n[i] == UNKNOWN && c->kind[i + 1] != ']') {
         flag = 1;
         c->aux[i] = 1;
     } else if (k == '{' && (c->bk[i] == B_STRUCT || c->bk[i] == B_ENUM)) flag = 1;
@@ -26,7 +27,7 @@ PASS(rec_flag, S_TOK) {
     else if (k == '{' && i && c->kind[i - 1] == ')' && c->role[c->match[i - 1]] == N_LITERAL) d = literal_dcl(c, c->match[i - 1]);
     if (d != NONE) {
         uint a = open_array(c, d);
-        if (k == '=' && is_named_constant(c, d)) flag = 1;
+        if (k == '=' && c->dcl_kind[d] == D_VAR && (decl_flags(c, d) & DF_CONSTEXPR) && (is_scalar(c->dcl_type[d]) || rec_kind(c, c->dcl_type[d]) == R_TYPEOF)) flag = 1;
         if (a != NONE) {
             if (a < c->dcl_tok[d]) fail(c, i, E_UNSUPPORTED); // the size belongs to a typedef
             flag = 1;
@@ -39,6 +40,7 @@ PASS(rec_clear, S_DCL) { c->dcl_size[i] = NONE; c->dcl_off[i] = 0; c->dcl_bits[i
 PASS(rec_init, S_REC) { c->rec_done[i] = 0; }
 
 static bool pending(constant Ctx *c, uint ty, bool through, uint round) {
+    if (is_late(c, ty)) return true;
     for (uint steps = 0; steps < 64; steps++) {
         if (IS_PTR(ty)) {
             if (!through) return false;
@@ -72,6 +74,10 @@ static bool ready(constant Ctx *c, uint lo, uint hi, uint self, uint round) {
             if (!(when < round || (when != NONE && c->enc[c->dcl_tok[d]] == self))) return false;
         } else if (is_named_constant(c, d) && !(c->dcl_size[d] < round)) return false;
         else if (c->dcl_kind[d] != D_TYPEDEF && pending(c, c->dcl_type[d], true, round)) return false;
+        uint f = TY_ID(c->dcl_type[d]);
+        if (rec_kind(c, f) != R_FUNC) continue;
+        Params q = params_begin(c, f - TY_REC);
+        for (uint x = q.unprototyped ? NONE : params_next(c, &q); x != NONE; x = params_next(c, &q)) if (is_late(c, c->dcl_type[x])) return false;
     }
     return true;
 }
@@ -173,6 +179,7 @@ static uint enumerate(constant Ctx *c, Work *w, uint *p, ulong *next) {
             if (int_constant(c, w, q, E_NOT_CONST, &v) == NEED) return NEED;
             *next = v;
         }
+        if (is_late(c, c->dcl_type[d])) return WAIT;
         if (!is_int(c->dcl_type[d])) { fail(c, c->enc[*p], E_TYPE); return DONE; }
         if (*next != wrap(*next, c->dcl_type[d])) fail(c, *p, E_INEXACT);
         c->dcl_off[d] = (uint)*next;
@@ -203,6 +210,34 @@ static uint named_constant(constant Ctx *c, Work *w, uint t) {
     return DONE;
 }
 
+// The type that a typeof's '(', or an `auto`, stands for.
+static uint type_of(constant Ctx *c, Work *w, uint t) {
+    uint ty = TY_INT, q = 0, root;
+    if (c->kind[t] == '(' && c->pk[t] == P_TYPE) {
+        uint d = literal_dcl(c, t);
+        if (is_late(c, c->dcl_type[d])) return WAIT;
+        ty = c->dcl_type[d];
+        q = c->dcl_qual[d];
+    } else {
+        bool is_auto = c->kind[t] == K_AUTO;
+        uint end = is_auto ? init_end(c, c->dcl_end[literal_dcl(c, t - 1)] + 1) : c->match[t];
+        root = c->eroot[end];
+        if (root == NONE) fail(c, end, E_EXPR);
+        else if (!typed(w, root)) return NEED;
+        else if (c->ty[root] != TY_NONE) {
+            ty = is_auto ? value_type(c, root) : c->ty[root];
+            q = is_auto ? value_qual(c, root) : c->qual[root];
+            if (is_late(c, ty)) return WAIT;
+            if (is_auto ? ty == TY_VOID : bits_of(c, root) != 0) { fail(c, c->lo[root], E_OPERANDS); ty = TY_INT; }
+        }
+    }
+    if (c->kind[t - 1] == K_TYPEOF_UNQUAL) q &= ~Q_CV;
+    c->ty_child[t] = ty;
+    c->qual[t] = q;
+    c->ty_n[t] = 1;
+    return DONE;
+}
+
 static uint array_size(constant Ctx *c, Work *w, uint t) {
     long v;
     if (int_constant(c, w, c->match[t], E_SIZE, &v) == NEED) return NEED;
@@ -214,20 +249,27 @@ static uint array_size(constant Ctx *c, Work *w, uint t) {
 static bool resolve_row(constant Ctx *c, uint t, uint round) {
     uint k = c->kind[t], a = 0, p = t + 1, state;
     ulong next = 0;
-    bool named = k == '=' && is_named_constant(c, c->eroot[t]);
+    bool named = false, is_typeof = c->ty_kind[t] == R_TYPEOF;
+    if (k == '=') {
+        uint d = c->eroot[t];
+        if (is_late(c, c->dcl_type[d])) return false;
+        named = is_named_constant(c, d);
+        if (!named && open_array(c, d) == NONE) return true; // a typeof made it a struct
+    }
     bool is_enum = k == '{' && c->bk[t] == B_ENUM, is_struct = k == '{' && c->bk[t] == B_STRUCT;
     Work w = {NONE, NONE, round};
     Layout s = {NONE, 0, 0, 1, 0, 0, 0, 1};
     Walk q;
     if (is_struct) s.d = next_member(c, t, first_dcl(c, t));
-    else if (k != '[' && !is_enum && !named) { // an array whose initialiser decides its size
+    else if (k != '[' && !is_enum && !named && !is_typeof) { // an array whose initialiser decides its size
         a = c->dcl_type[k == '=' ? c->eroot[t] : literal_dcl(c, c->match[t - 1])] - TY_REC;
         if (pending(c, c->ty_child[a], false, round)) return false;
         if (size_of(c, c->ty_child[a]) == UNKNOWN) { fail(c, t, E_INIT); return true; }
         walk_begin(c, &q, a + TY_REC, k == '=' ? t + 1 : t);
     }
     for (;;) {
-        if (k == '[') state = array_size(c, &w, t);
+        if (is_typeof) state = type_of(c, &w, t);
+        else if (k == '[') state = array_size(c, &w, t);
         else if (is_struct) state = layout(c, &w, &s, t);
         else if (named) state = named_constant(c, &w, t);
         else if (is_enum) state = enumerate(c, &w, &p, &next);
@@ -241,7 +283,7 @@ static bool resolve_row(constant Ctx *c, uint t, uint round) {
     return state == DONE;
 }
 
-#define ROUNDS 24 // must match src/compile.rs
+#define ROUNDS (c->link[L_STD] == STD_C23 ? 64 : 24) // must match src/compile.rs
 PASS(resolve, S_REC) {
     if (c->rec_done[i] || (arg > 1 && c->link[L_PENDING] + 1 < arg)) return;
     if (resolve_row(c, c->rec_tok[i], arg)) c->rec_done[i] = 1;
@@ -249,6 +291,27 @@ PASS(resolve, S_REC) {
         c->link[L_PENDING] = arg;
         if (arg == ROUNDS) fail(c, c->rec_tok[i], E_TOO_COMPLEX);
     }
+}
+
+// Puts types that became known in this round where they belong.
+PASS(late_types, S_LATE) {
+    uint rec = c->late_rec[i], d = c->late_dcl[i], at = c->late_at[i], levels = c->late_levels[i];
+    if (rec == NONE || c->ty_n[rec] != 1 || (arg > 1 && c->link[L_PENDING] + 1 < arg)) return;
+    uint ty = c->ty_child[rec], qual = c->qual[rec];
+    uint around = (at == NONE ? c->dcl_type[d] : c->ty_child[at]) / PTR;
+    c->late_rec[i] = NONE;
+    c->dcl_qual[d] |= q_shift(qual, levels);
+    if (at != NONE && TY_ID(c->ty_child[at]) != TY_REC + rec) return; // a declaration with the same record did it
+    if (ty / PTR + around > 15) { fail(c, c->dcl_tok[d], E_TOO_COMPLEX); return; }
+    uint k = around ? R_NOTHING : rec_kind(c, ty);
+    if (at == NONE && (k == R_ARRAY || k == R_FUNC)) {
+        if (c->dcl_kind[d] == D_PARAM) {
+            ty = k == R_ARRAY ? c->ty_child[ty - TY_REC] + PTR : ty + PTR;
+            c->dcl_qual[d] <<= Q_LEVEL;
+        } else if (c->dcl_kind[d] == D_VAR && k == R_FUNC) fail(c, c->dcl_tok[d], E_UNSUPPORTED); // names are linked already
+    }
+    if (at == NONE) c->dcl_type[d] = ty + around * PTR;
+    else c->ty_child[at] = ty + around * PTR;
 }
 
 // Alignment of variables beyond what every one gets. Runs once all expressions are typed.

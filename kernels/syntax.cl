@@ -259,11 +259,12 @@ static uint paren_kind(constant Ctx *c, uint t, uint phase) {
     uint q = t ? c->kind[t - 1] : 0, first = t + 1, k = c->kind[first];
     if (q == K_IF || q == K_WHILE || q == K_FOR || q == K_SWITCH || q == K_STATIC_ASSERT) return P_CTRL;
     if (q == K_GENERIC) return P_GENERIC;
+    if (q == K_TYPEOF || q == K_TYPEOF_UNQUAL) return names_type(c, first, phase) ? P_TYPE : P_CTRL;
     if (k == ')') return P_NONE; // a call or an empty parameter list
     if (q == ')' && c->match[t - 1] != NONE) {
         // `(*f)(int)` has parameters, `(int)(char)x` is two casts.
         uint m = c->match[t - 1], b = m ? c->kind[m - 1] : 0;
-        if (names_type(c, m + 1, phase) || b == K_IF || b == K_WHILE || b == K_FOR || b == K_SWITCH) q = 0;
+        if (names_type(c, m + 1, phase) || b == K_IF || b == K_WHILE || b == K_FOR || b == K_SWITCH || b == K_TYPEOF || b == K_TYPEOF_UNQUAL) q = 0;
         if (c->enc[t] == NONE && q == ')') return P_PARAMS;
     }
     bool type = names_type(c, first, phase) || is_storage(k);
@@ -350,7 +351,7 @@ static uint type_bit(uint k) {
 // Reads declaration specifiers, then marks where each declarator starts.
 PASS(ds_walk, S_DS) {
     uint s = c->ds_tok[i], t = s, flags = 0, seen = 0, longs = 0, base = NONE;
-    uint ctx;
+    uint ctx, word = NONE; // the `auto`
     decl_start(c, s, arg, &ctx);
     c->t2x[s] = i;
     c->ds_ref[i] = NONE;
@@ -365,6 +366,18 @@ PASS(ds_walk, S_DS) {
             t = close;
             continue;
         }
+        if ((k == K_TYPEOF || k == K_TYPEOF_UNQUAL) && base == NONE && !seen && !longs) {
+            if (c->kind[t + 1] != '(') { fail(c, t + 1, E_LPAREN); return; }
+            c->isdecl[t++] = 1;
+            uint close = c->match[t];
+            if (close == t + 1) { fail(c, close, E_EXPR); return; }
+            if (c->pk[t] == P_TYPE) c->isdecl[t] = c->isdecl[close] = 1;
+            base = TY_REC + t; // stands for the type until `resolve` knows it
+            c->ty_kind[t] = R_TYPEOF;
+            t = close;
+            continue;
+        }
+        if (k == K_AUTO) word = t;
         if (k == K_CONST) flags |= DF_CONST;
         else if (k == K_VOLATILE) flags |= DF_VOLATILE;
         else if (is_qualifier(k) || k == K_INLINE || k == K_AUTO || k == K_REGISTER || k == K_NORETURN) {}
@@ -379,7 +392,7 @@ PASS(ds_walk, S_DS) {
             c->isdecl[t] = 1;
             c->ds_ref[i] = t;
             base = k == K_ENUM ? TY_INT : TY_REC + t;
-            uint word = t, under = TY_INT;
+            uint tag = t, under = TY_INT;
             if (k != K_ENUM) c->ty_kind[t] = R_TAG; // resolved once tags are known
             else if (c->link[L_STD] == STD_C23) { c->ty_kind[t] = R_TAG; base = TY_REC + t; }
             if (c->kind[t + 1] == T_ID) {
@@ -402,14 +415,14 @@ PASS(ds_walk, S_DS) {
                 if (under == TY_NONE && (some || l)) under = basic_type(some, l);
                 if (under < TY_REC && !is_int(under)) { fail(c, t + 1, E_TYPE); return; }
                 if (c->kind[name] == T_ID && (c->kind[t + 1] == '{' || c->kind[t + 1] == ';')) c->t3[name] = 1;
-                c->ty_child[word] = under;
-                c->ty_n[word] = 1; // marks that it was chosen
+                c->ty_child[tag] = under;
+                c->ty_n[tag] = 1; // marks that it was chosen
             }
             if (k == K_ENUM && c->kind[t + 1] == '{') c->ty_child[t + 1] = under;
             if (k != K_ENUM && c->kind[t + 1] == '{') c->ty_kind[t + 1] = k == K_STRUCT ? R_STRUCT : R_UNION;
             if (c->kind[t + 1] == '{') { t = c->match[t + 1]; c->isdecl[c->match[t]] = 1; }
             else if (c->kind[name] != T_ID) { fail(c, t + 1, E_NAME); return; }
-        } else if (k == T_ID && base == NONE && !seen && !longs) {
+        } else if (k == T_ID && base == NONE && !seen && !longs && !(word != NONE && c->kind[t + 1] == '=')) { // not the x of `auto x = 1`
             c->ds_ref[i] = t;
             base = TY_REC + t; // an alias record, filled in once names are known
             c->ty_kind[t] = R_ALIAS;
@@ -421,6 +434,12 @@ PASS(ds_walk, S_DS) {
         c->isdecl[t] = 1;
     }
     if (seen == (2 | 64)) flags |= DF_SCHAR;
+    if (base == NONE && !seen && !longs && word != NONE && c->link[L_STD] == STD_C23 && !(ctx & (DF_PARAM | DF_ABSTRACT | DF_MEMBER))) {
+        base = TY_REC + word;
+        c->ty_kind[word] = R_TYPEOF;
+        c->t2x[word] = i;
+        flags |= DF_AUTO;
+    }
     if (base == NONE) base = seen || longs ? basic_type(seen, longs) : TY_NONE;
     if (base == TY_NONE) { fail(c, t, E_TYPE); return; }
     c->ds_end[i] = t;
@@ -445,6 +464,7 @@ PASS(ds_walk, S_DS) {
             if (is_open(k)) at = c->match[at];
         }
         if (c->kind[at] == ';') return;
+        if (flags & DF_AUTO) { fail(c, at, E_UNEXPECTED); return; } // it declares one name
         if (c->kind[at] != ',') { fail(c, at, E_SEMI); return; }
         t = at + 1;
     }
@@ -537,6 +557,7 @@ PASS(dcl_walk, S_DCL) {
     else ok = after == ',' || after == ';' || after == '=' || (body && func && !(flags & DF_TYPEDEF));
     if (!ok) { fail(c, r, name == NONE ? E_NAME : E_UNEXPECTED); return; }
     if (name == NONE && !(flags & (DF_PARAM | DF_ABSTRACT)) && !((flags & DF_MEMBER) && (after == ':' || t == r && after == ';' && start == t))) { fail(c, r, E_NAME); return; }
+    if ((flags & DF_AUTO) && (name != start || r != start + 1 || after != '=' || c->kind[r + 1] == '{')) { fail(c, name != start ? start : r + (after == '='), name != start ? E_NAME : E_INIT); return; }
     if ((flags & DF_CONSTEXPR) && after != '=') { fail(c, r, E_INIT); return; }
     if (after == ':' && (flags & DF_ABSTRACT)) c->lab[r] = 1;
     c->t_data[i] = qual; // without what a typedef adds `levels` further in
@@ -717,6 +738,23 @@ PASS(canon_dcls, S_DCL) {
     } else if (c->dcl_kind[i] == D_VAR && rec_kind(c, t) == R_FUNC) c->dcl_kind[i] = D_FUNC; // via a typedef
     c->dcl_type[i] = t;
     c->dcl_qual[i] = qual;
+}
+
+// Lists declarations that wait for a typeof or auto.
+PASS(late_flag, S_DCL) {
+    c->t_bss[i] = i;
+    c->t_data[i] = c->dcl_ds[i] != NONE || c->dcl_kind[i] == D_ENUMC ? is_late(c, c->dcl_type[i]) : 0;
+}
+PASS(late_init, S_LATE) {
+    uint t = c->dcl_type[c->late_dcl[i]], levels = t / PTR, at = NONE;
+    for (t = TY_ID(t); c->ty_kind[t - TY_REC] != R_TYPEOF; t = TY_ID(t)) {
+        at = t - TY_REC;
+        t = c->ty_child[at];
+        levels += t / PTR + (c->ty_kind[at] == R_FUNC);
+    }
+    c->late_rec[i] = t - TY_REC;
+    c->late_at[i] = at;
+    c->late_levels[i] = levels;
 }
 
 // ---- Linkage -----------------------------------------------------------------

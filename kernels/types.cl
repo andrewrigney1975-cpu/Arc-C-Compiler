@@ -9,6 +9,10 @@ static void type_context(constant Ctx *c, uint root) {
         if (!is_num(c, root) || !is_int(c->ty[root])) fail(c, c->lo[root], E_NOT_CONST);
         return;
     }
+    if (c->lo[root] > 1 && (c->kind[c->lo[root] - 2] == K_TYPEOF || c->kind[c->lo[root] - 2] == K_TYPEOF_UNQUAL)) {
+        for (uint i = c->lo[root]; i <= c->hi[root]; i++) c->use[i] = NONE; // it is not evaluated, so its names need no definition
+        return;
+    }
     uint before = c->lo[root] ? c->lo[root] - 1 : 0, k = c->kind[before], got = value_type(c, root);
     uint after = c->hi[root] + 1, want = c->ini_ty[root];
     if (want != NONE) {

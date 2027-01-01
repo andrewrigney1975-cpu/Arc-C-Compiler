@@ -389,6 +389,11 @@ and `signed char` for each level of a type, up to 10 levels. `restrict` is ignor
 `case` can use it. It is still a variable with an address. Arrays and structs only have their values checked; their elements are not constants, as in C23.
 An enum's chosen type replaces `int` everywhere. An enum without one is always `int`, even if a value does not fit. Assigning to a `const` object is an error.
 
+**`typeof` and `auto`.** Each is a placeholder type and a row of the table of sizes and constants. Once its expression is typed, a pass over the
+declarations that use it puts the real type in place, so nothing after the rounds sees a placeholder. C23 gets 64 rounds instead of 24, because each
+`auto` may depend on the one before it; a longer chain is reported as too complex. An `auto` declares one plain name: `auto a = 1, b = 2;` and `auto *p`
+are errors, though Clang allows them. So is declaring a function with `typeof(f) g;`. `nullptr_t` is a `void *` with a mark that only `_Generic` sees.
+
 **Structs.** Layout follows Clang's rules for Windows, including bit-fields and `#pragma pack`, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
@@ -483,7 +488,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M10.2 | `typeof`, `auto`, `nullptr` | As M10.1 |
 | M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
 
-M1 to M10.1 are done. M10.2 and M11 are planned:
+M1 to M10 are done. M11 is planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
