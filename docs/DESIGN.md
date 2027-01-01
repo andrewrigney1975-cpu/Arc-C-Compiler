@@ -438,7 +438,7 @@ Pareas's register allocator walked each function sequentially and dominated its 
 - `rax rcx rdx r8-r11` are scratch registers within one instruction pattern.
 
 The seven slot registers are preserved across calls under the Windows x64 convention, so temporaries survive
-calls without extra work. Floating-point temporaries travel through the same slots as raw bits.
+calls without extra work. Floating-point temporaries that outlive a call travel through the same slots as raw bits.
 
 Functions save only the slot registers they use.
 
@@ -451,6 +451,9 @@ Operators with a known value become that constant, and their operands produce no
 **Structs in calls.** `var_uses` notes which variables are assigned to, and which have their address taken; the rest can change only through code that names
 them. So an argument needs no copy if it is such a variable and the function, when known, leaves its parameter alone. A struct result is built directly in
 the variable it initialises or is assigned to, if no argument mentions that variable, and `return f(x)` passes on the caller's own place for the result.
+
+**Floating point.** A floating-point temporary in slots 0 to 3 is in `xmm2` to `xmm5` instead, if nothing between it and its user has a side effect. Calls
+may overwrite these registers, so the others stay in their slots as raw bits, and functions have no more registers to save.
 
 ### 9.2 Emission
 

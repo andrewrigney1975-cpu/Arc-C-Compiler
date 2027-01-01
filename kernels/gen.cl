@@ -234,7 +234,6 @@ static void int_to_float(Out *o, uint from, bool single) {
         if (!is_wide(from)) bn(o, is_unsigned(from) ? 0xc089 : 0xc06348, is_unsigned(from) ? 2 : 3); // extend eax to rax
         b1(o, p); bn(o, 0xc02a0f48UL, 4);
     }
-    bn(o, RAX_FROM_XMM0, 5);
 }
 static void float_to_int(Out *o, bool single, uint to) {
     bn(o, XMM0_FROM_RAX, 5);
@@ -251,27 +250,27 @@ static void float_to_int(Out *o, bool single, uint to) {
     bn(o, 0x3ff8ba0f48UL, 5);              // btc rax, 63
 }
 
-static void convert_rax(Out *o, uint from, uint to) {
-    if (!needs_code(from, to)) return;
+// Converts rax. Returns true if the result is in xmm0 instead, which it is if `to` is a floating-point type.
+static bool convert(Out *o, uint from, uint to) {
+    if (!needs_code(from, to)) return false;
     if (to == TY_BOOL) {
         test_rax(o, from);
         b3(o, 0xc0950f); // setne al
         b3(o, 0xc0b60f); // movzx eax, al
-        return;
+        return false;
     }
     if (is_float(from) && is_float(to)) {
         bn(o, XMM0_FROM_RAX, 5);
         b1(o, prefix(from == TY_FLOAT)); bn(o, 0xc05a0f, 3); // cvtss2sd or cvtsd2ss
-        bn(o, RAX_FROM_XMM0, 5);
-        return;
+        return true;
     }
-    if (is_float(to)) { int_to_float(o, from, to == TY_FLOAT); return; }
+    if (is_float(to)) { int_to_float(o, from, to == TY_FLOAT); return true; }
     if (is_float(from)) {
         float_to_int(o, from == TY_FLOAT, to);
-        if (basic_size(to) >= 4 && !is_bitint(to)) return;
+        if (basic_size(to) >= 4 && !is_bitint(to)) return false;
         from = TY_LLONG;
     }
-    if (is_bitint(to) && (basic_size(to) < 8 || is_wide(from))) { cut(o, RAX, to); return; }
+    if (is_bitint(to) && (basic_size(to) < 8 || is_wide(from))) { cut(o, RAX, to); return false; }
     switch (IS_PTR(to) ? 8 : basic_size(to)) {
         case 1: b3(o, is_unsigned(to) ? 0xc0b60f : 0xc0be0f); break;
         case 2: b3(o, is_unsigned(to) ? 0xc0b70f : 0xc0bf0f); break;
@@ -280,7 +279,9 @@ static void convert_rax(Out *o, uint from, uint to) {
             else b3(o, 0xc06348);                 // movsxd rax, eax
     }
     cut(o, RAX, to);
+    return false;
 }
+static void convert_rax(Out *o, uint from, uint to) { if (convert(o, from, to)) bn(o, RAX_FROM_XMM0, 5); }
 
 inline bool is_step(uint r) { return r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC; }
 inline uint basic_size_of(uint t) { return IS_PTR(t) ? 8 : basic_size(t); }
@@ -296,12 +297,14 @@ static uint var_offset(constant Ctx *c, uint dcl) { return c->dcl_loc[c->dcl_def
 
 // Where the value of an expression is when its user needs it: in a register, a number, in memory, or the address of something
 // in memory. Variables, constants and members that are used at once emit no code of their own (see `folds`).
-enum { A_REG, A_IMM, A_MEM, A_ADDR };
+enum { A_REG, A_IMM, A_MEM, A_ADDR, A_XMM };
 typedef struct { uint kind, reg, disp, type; bool wide; ulong v; } Arg; // reg: also the base of an address
 
 #define F_GONE 1   // the user of this node reads it with arg_of
 #define F_FLAGS 2  // a comparison that leaves its result in the flags
 #define F_UNUSED 4 // the value is not needed
+#define F_XMM 8    // a floating-point value in xmm(2 + slot) instead of the slot, which no call may come between
+#define XMM 32     // as a register number: plus n for xmmN
 
 inline bool is_imm(constant Ctx *c, uint t) { // not `&x` of a constexpr x
     return is_num(c, t) && is_scalar(c->ty[t]) && !(c->role[t] == N_ID && !c->ld[t] && c->dcl_kind[c->use[t]] == D_VAR);
@@ -324,6 +327,7 @@ static Arg place_arg(Out *o, uint t, uint s, uint scratch) {
 }
 static Arg arg_of(Out *o, uint t, uint s, uint scratch) {
     constant Ctx *c = o->c;
+    if (c->fold[t] & F_XMM) { Arg x = {A_XMM, 2 + s, 0, TY_DOUBLE, false, 0}; return x; }
     if (!(c->fold[t] & F_GONE)) return slot_arg(o, s);
     Arg a = {A_IMM, 0, 0, TY_ULLONG, false, c->cval[t]};
     if (is_imm(c, t)) return a;
@@ -343,16 +347,19 @@ static Arg object_arg(Out *o, uint t, uint s, uint scratch) {
     if (s >= 7) get(o, scratch, s);
     return a;
 }
+static void xmm_from(Out *o, uint x, uint reg) { b1(o, 0x66); rr(o, 1, 0x0f6e, x, reg); }
+static void xmm_to(Out *o, uint reg, uint x) { b1(o, 0x66); rr(o, 1, 0x0f7e, x, reg); }
+static void xmm_copy(Out *o, uint to, uint from) { if (to != from) rr(o, 0, 0x0f28, to, from); }
 static void fetch(Out *o, uint reg, Arg a) {
     if (a.kind == A_IMM) load_imm(o, reg, a.v);
+    else if (a.kind == A_XMM) xmm_to(o, reg, a.reg);
     else if (a.kind == A_MEM) load_at(o, reg, a.reg, NONE, 0, a.disp, a.type, a.wide);
     else if (a.kind == A_REG || (!a.disp && a.reg != RIP)) { if (reg != a.reg) rr(o, 1, 0x8b, reg, a.reg); }
     else mem(o, 1, 0x8d, reg, a.reg, a.disp);
 }
-static void xmm_from(Out *o, uint x, uint reg) { b1(o, 0x66); rr(o, 1, 0x0f6e, x, reg); }
-static void xmm_to(Out *o, uint reg, uint x) { b1(o, 0x66); rr(o, 1, 0x0f7e, x, reg); }
 static void fetch_xmm(Out *o, uint x, Arg a, uint type) {
     if (a.kind == A_MEM) { b1(o, prefix(type == TY_FLOAT)); mem(o, 0, 0x0f10, x, a.reg, a.disp); return; }
+    if (a.kind == A_XMM) { xmm_copy(o, x, a.reg); return; }
     if (a.kind == A_IMM) { load_imm(o, RAX, a.v); a.reg = RAX; }
     xmm_from(o, x, a.reg);
 }
@@ -364,6 +371,7 @@ static void store_arg(Out *o, Arg to, Arg v, uint type) {
         bn(o, v.v, min(size, 4u));
         return;
     }
+    if (v.kind == A_XMM) { b1(o, prefix(type == TY_FLOAT)); mem(o, 0, 0x0f11, v.reg, to.reg, to.disp); return; }
     if (v.kind != A_REG) { fetch(o, RAX, v); v.reg = RAX; }
     store(o, v.reg, to.reg, to.disp, type);
 }
@@ -404,12 +412,14 @@ static void compare(Out *o, uint op, uint t, Arg a, Arg b) {
     }
     // Unordered sets carry, zero and parity, so test "above" with swapped operands.
     bool swap = op == '<' || op == T_LE;
-    fetch_xmm(o, 0, a, t);
-    fetch_xmm(o, 1, b, t);
+    Arg first = swap ? b : a, second = swap ? a : b;
+    uint x = first.kind == A_XMM ? first.reg : 0, y = second.kind == A_XMM ? second.reg : 1;
+    fetch_xmm(o, x, first, t);
+    if (second.kind != A_MEM) fetch_xmm(o, y, second, t);
     if (t != TY_FLOAT) b1(o, 0x66);
-    bn(o, swap ? 0xc82e0f : 0xc12e0f, 3); // ucomisd
+    if (second.kind == A_MEM) mem(o, 0, 0x0f2e, x, second.reg, second.disp); else rr(o, 0, 0x0f2e, x, y); // ucomisd
 }
-// reg = a op b, for operands of type t. reg is rax or the slot of a. Uses rax, rcx and rdx.
+// reg = a op b, for operands of type t. reg is rax, xmm0, or the slot of a. Uses rax, rcx, rdx, xmm0 and xmm1.
 static void binary(Out *o, uint op, uint t, uint reg, Arg a, Arg b) {
     uint w = is_wide(t), u = is_unsigned(t);
     if (is_compare(op)) {
@@ -422,11 +432,12 @@ static void binary(Out *o, uint op, uint t, uint reg, Arg a, Arg b) {
     }
     if (is_float(t)) {
         uint code = op == '+' ? 0x0f58 : op == '-' ? 0x0f5c : op == '*' ? 0x0f59 : 0x0f5e;
-        fetch_xmm(o, 0, a, t);
-        if (b.kind != A_MEM) fetch_xmm(o, 1, b, t);
+        uint x = reg >= XMM ? reg - XMM : 0, y = b.kind == A_XMM ? b.reg : 1;
+        fetch_xmm(o, x, a, t);
+        if (b.kind != A_MEM) fetch_xmm(o, y, b, t);
         b1(o, prefix(t == TY_FLOAT));
-        if (b.kind == A_MEM) mem(o, 0, code, 0, b.reg, b.disp); else rr(o, 0, code, 0, 1);
-        xmm_to(o, reg, 0);
+        if (b.kind == A_MEM) mem(o, 0, code, x, b.reg, b.disp); else rr(o, 0, code, x, y);
+        if (reg < XMM) xmm_to(o, reg, x);
         return;
     }
     if (op == '/' || op == '%') {
@@ -556,17 +567,24 @@ static void emit_call(Out *o, uint t, uint s) {
         else if (known & CF_VAR) fetch(o, RCX, result_place(c, t));
         else mem(o, 1, 0x8d, RCX, RBP, temp_offset(c, t));
     }
-    uint arg = c->rc[t];
+    uint arg = c->rc[t], first[4] = {NONE, NONE, NONE, NONE}; // the arguments that go into registers
     for (uint i = n; i-- > 0;) {
-        uint k = i + hidden, a = i ? c->rc[arg] : arg, ty = c->conv[a] != TY_NONE ? c->conv[a] : value_type(c, a);
-        uint reg = k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : k == 3 ? R9 : RAX;
+        uint k = i + hidden, a = i ? c->rc[arg] : arg;
         if (i) arg = c->lc[arg];
-        Arg v = arg_of(o, a, s + 1 + i, R10);
-        if (k < 4 && is_float(ty) && (known & CF_PLAIN)) { fetch_xmm(o, k, v, ty); continue; }
-        fetch(o, reg, v);
-        if (k < 4) { if (is_float(ty)) xmm_from(o, k, reg); continue; } // variadic functions look in both kinds of register
+        if (k < 4) { first[k] = a; continue; }
+        fetch(o, RAX, arg_of(o, a, s + 1 + i, R10));
         b4(o, 0x24848948); // mov [rsp + disp32], rax
         b4(o, 8 * k);
+    }
+    for (uint k = hidden; k < 4; k++) { // upwards, so that no xmm register is overwritten before it is read
+        uint a = first[k], reg = k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : R9;
+        if (a == NONE) break;
+        uint ty = c->conv[a] != TY_NONE ? c->conv[a] : value_type(c, a);
+        Arg v = arg_of(o, a, s + 1 + k - hidden, R10);
+        if (is_float(ty)) {
+            fetch_xmm(o, k, v, ty);
+            if (!(known & CF_PLAIN)) xmm_to(o, reg, k); // variadic functions look in both kinds of register
+        } else fetch(o, reg, v);
     }
     if (direct_call(c, fn)) {
         b1(o, 0xe8);
@@ -575,7 +593,7 @@ static void emit_call(Out *o, uint t, uint s) {
         get(o, RAX, s);
         b2(o, 0xd0ff); // call rax
     }
-    if (is_float(c->ty[t])) bn(o, RAX_FROM_XMM0, 5);
+    if (is_float(c->ty[t]) && !(c->fold[t] & (F_XMM | F_UNUSED))) bn(o, RAX_FROM_XMM0, 5);
     if (!hidden && is_struct(c, c->ty[t])) { // a small struct came back in rax
         mem(o, 1, 0x89, RAX, RBP, temp_offset(c, t));
         mem(o, 1, 0x8d, RAX, RBP, temp_offset(c, t));
@@ -592,12 +610,14 @@ static void emit_node(Out *o, uint t) {
     bool passed = is_struct(c, ty) && is_argument(c, t);
     uint reg = s < 7 && conv == TY_NONE && !passed ? slot_reg[s] : RAX; // where the value goes at once if possible
     if (is_imm(c, t)) { // already converted
+        if (flags & F_XMM) { load_imm(o, RAX, c->cval[t]); xmm_from(o, 2 + s, RAX); return; }
         reg = s < 7 ? slot_reg[s] : RAX;
         load_imm(o, reg, c->cval[t]);
         if (s >= 7) put(o, s, RAX);
         return;
     }
-    bool in_reg = false, in_rax = true; // else the value is already in the slot
+    bool in_xmm = flags & F_XMM, in_xmm0 = false, in_reg = false, in_rax = true; // else the value is already in the slot
+    if (in_xmm && conv == TY_NONE) reg = XMM + 2 + s;
     switch (r) {
         case N_STR: mem(o, 1, 0x8d, RAX, RIP, c->link[L_STRS] + c->str_off[t] - c->link[L_CODE]); break;
         case N_LITERAL: {
@@ -630,7 +650,8 @@ static void emit_node(Out *o, uint t) {
                 }
             }
             if (c->ld[t] && bits) { load_part(o, a.reg, a.disp, ty, bits); break; }
-            if (c->ld[t]) load_at(o, reg, a.reg, index, scale, a.disp, ty, false);
+            if (c->ld[t] && reg >= XMM) { b1(o, prefix(ty == TY_FLOAT)); mem_at(o, 0, 0x0f10, reg - XMM, a.reg, index, scale, a.disp); }
+            else if (c->ld[t]) load_at(o, reg, a.reg, index, scale, a.disp, ty, false);
             else if (index == NONE && !a.disp && a.reg == reg) {}
             else mem_at(o, 1, 0x8d, reg, a.reg, index, scale, a.disp);
             in_reg = true;
@@ -685,7 +706,7 @@ static void emit_node(Out *o, uint t) {
                     a.reg = RAX;
                 } else a.type = ty;
                 a.wide = false;
-                reg = RAX;
+                reg = is_float(as) ? XMM : RAX;
             } else a = arg_of(o, l, s, R10);
             if (IS_PTR(ty)) {
                 if (!assigns && IS_PTR(b_ty)) { Arg other = a; a = b; b = other; reg = RAX; } // number + pointer
@@ -700,6 +721,12 @@ static void emit_node(Out *o, uint t) {
                 bn(o, 0xf9f7489948UL, 5); // cqo; idiv rcx
             }
             if (!assigns) { cut(o, reg, ty); in_reg = true; break; }
+            if (reg == XMM && (flags & F_UNUSED) && !needs_code(as, ty)) {
+                Arg v = {A_XMM, 0, 0, as, false, 0};
+                store_arg(o, p, v, ty);
+                break;
+            }
+            if (reg == XMM) xmm_to(o, RAX, 0);
             cut(o, RAX, as);
             convert_rax(o, as, ty);
             store_part(o, p.reg, p.disp, ty, bits);
@@ -723,7 +750,7 @@ static void emit_node(Out *o, uint t) {
             else store_arg(o, to, v, ty);
             break;
         }
-        case N_CALL: emit_call(o, t, s); break;
+        case N_CALL: emit_call(o, t, s); in_xmm0 = in_xmm && is_float(ty); break;
         case N_LAND: case N_LOR: // a short circuit arrives here with 0 or 1
             get(o, RAX, s);
             test_rax(o, value_type(c, x));
@@ -732,7 +759,12 @@ static void emit_node(Out *o, uint t) {
             break;
         case N_COLON: case N_ARG: return;
         case N_CAST: case N_PLUS: case N_ADDR:
-            if (c->fold[x] & F_GONE) { fetch(o, reg, arg_of(o, x, s, R10)); in_reg = true; break; }
+            if (c->fold[x] & (F_GONE | F_XMM)) {
+                Arg v = arg_of(o, x, s, R10);
+                if (reg >= XMM) fetch_xmm(o, reg - XMM, v, ty); else fetch(o, reg, v);
+                in_reg = true;
+                break;
+            }
             // fall through
         default: in_rax = false; // the operand's value is already in the slot
     }
@@ -749,10 +781,13 @@ static void emit_node(Out *o, uint t) {
             mem(o, 1, 0x8d, RAX, RBP, at);
         }
     }
-    if (!in_rax && conv == TY_NONE) return;
+    if (!in_rax && conv == TY_NONE && !in_xmm) return;
     if (!in_rax) get(o, RAX, s);
-    if (conv != TY_NONE) convert_rax(o, have, conv);
-    put(o, s, RAX);
+    if (in_xmm0 && conv != TY_NONE) { bn(o, RAX_FROM_XMM0, 5); in_xmm0 = false; }
+    if (conv != TY_NONE) in_xmm0 = convert(o, have, conv);
+    if (!in_xmm) { if (in_xmm0) bn(o, RAX_FROM_XMM0, 5); put(o, s, RAX); }
+    else if (in_xmm0) xmm_copy(o, 2 + s, 0);
+    else xmm_from(o, 2 + s, RAX);
 }
 
 // ---- Statement tokens and short-circuit operators -----------------------------
@@ -891,8 +926,9 @@ static void emit_self(Out *o, uint t) {
         if (root == NONE) return;
         if (c->kind[before] == K_RETURN) {
             if (c->calls[strip_groups(c, root)] & CF_RETURN) { mem(o, 1, 0x8b, RAX, RBP, 16); jump(o, exit); return; }
-            fetch(o, RAX, arg_of(o, root, 0, R10));
-            if (is_float(c->conv[root] != TY_NONE ? c->conv[root] : type)) bn(o, XMM0_FROM_RAX, 5);
+            Arg v = arg_of(o, root, 0, R10);
+            uint as = c->conv[root] != TY_NONE ? c->conv[root] : type;
+            if (is_float(as)) fetch_xmm(o, 0, v, as); else fetch(o, RAX, v);
             if (is_struct(c, type)) {
                 uint n = size_of(c, type);
                 if (by_address(c, type)) {
@@ -1166,16 +1202,10 @@ PASS(effects, S_TOK) {
     c->t0[i] = !c->nocode[i] && (r == N_CALL || r == N_ASSIGN || r == N_OPASSIGN || r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC);
 }
 
-// Can the user of node t, which is t's outermost pair of parentheses, work with the value or place itself?
-static bool folds(constant Ctx *c, uint t) {
-    uint b = strip_groups(c, t), q = c->role[b] == N_ADDR ? strip_groups(c, c->rc[b]) : b, have = value_type(c, t), to = c->conv[t], p = c->parent[t];
-    bool number = is_imm(c, t), reads = !number && q == b && c->ld[b];
-    if (!number) {
-        for (uint g = t; g != b; g = c->rc[g]) if (needs_code(value_type(c, c->rc[g]), c->conv[c->rc[g]])) return false;
-        if (!c->pl_kind[q] || (q != b && c->ld[q]) || (q == b && is_struct(c, c->ty[b]) && is_argument(c, t) && ((c->calls[t] & CF_COPY) || !by_address(c, c->ty[b])))) return false;
-        if (reads && (bits_of(c, b) || spare_bits(c->ty[b]))) return false;
-        if (needs_code(have, to) && !(reads && is_int(have) && !is_bitint(have) && !is_bitint(to) && is_wide(to))) return false;
-    }
+// Does the user of node t, which is t's outermost pair of parentheses, get it through arg_of? If t is read late,
+// nothing in between may change a variable.
+static bool is_taken(constant Ctx *c, uint t, bool number, bool late) {
+    uint p = c->parent[t];
     if (p == NONE) return true;
     uint r = c->role[p], end = c->hi[p];
     switch (r) {
@@ -1189,15 +1219,35 @@ static bool folds(constant Ctx *c, uint t) {
         case N_NEG: case N_NOT: case N_LNOT: case N_CAST: case N_PLUS: case N_ADDR: case N_INDEX: case N_BINARY: case N_ASSIGN: case N_OPASSIGN: break;
         default: if (!is_step(r)) return false;
     }
-    return !reads || c->eff[end + 1] == c->eff[c->hi[t] + 1]; // it is read later than in its turn
+    return !late || c->eff[end + 1] == c->eff[c->hi[t] + 1]; // it is read later than in its turn
 }
+// Can the user of node t, which is t's outermost pair of parentheses, work with the value or place itself?
+static bool folds(constant Ctx *c, uint t) {
+    uint b = strip_groups(c, t), q = c->role[b] == N_ADDR ? strip_groups(c, c->rc[b]) : b, have = value_type(c, t), to = c->conv[t];
+    bool number = is_imm(c, t), reads = !number && q == b && c->ld[b];
+    if (!number) {
+        for (uint g = t; g != b; g = c->rc[g]) if (needs_code(value_type(c, c->rc[g]), c->conv[c->rc[g]])) return false;
+        if (!c->pl_kind[q] || (q != b && c->ld[q]) || (q == b && is_struct(c, c->ty[b]) && is_argument(c, t) && ((c->calls[t] & CF_COPY) || !by_address(c, c->ty[b])))) return false;
+        if (reads && (bits_of(c, b) || spare_bits(c->ty[b]))) return false;
+        if (needs_code(have, to) && !(reads && is_int(have) && !is_bitint(have) && !is_bitint(to) && is_wide(to))) return false;
+    }
+    return is_taken(c, t, number, reads);
+}
+inline bool returns(constant Ctx *c, uint t) { return c->lo[t] && c->kind[c->lo[t] - 1] == K_RETURN; } // is t, an entire expression, a return value?
 PASS(fold_nodes, S_TOK) {
     c->fold[i] = 0;
     uint r = c->role[i], t = i;
     if (c->nocode[i] || r <= N_SEP || (r == N_ID && direct_call(c, i))) return;
     while (c->parent[t] != NONE && c->role[c->parent[t]] == N_GROUP) t = c->parent[t];
     if (folds(c, t)) { c->fold[i] = F_GONE; return; }
-    uint b = strip_groups(c, t), p = c->parent[t], q = c->hi[t] + 1, k = c->kind[q], e = c->enc[q];
+    uint b = strip_groups(c, t), p = c->parent[t], have = value_type(c, t), user = p == NONE ? N_NONE : c->role[p];
+    if (is_float(c->conv[t] != TY_NONE ? c->conv[t] : have) && c->sd[c->lo[t]] < 4 && (i == b || i == t || c->role[i] == N_GROUP) && (t == b || !needs_code(have, c->conv[t]))
+        && !((user == N_ASSIGN || user == N_OPASSIGN) && c->lc[p] == t) && !is_step(user) && user != N_ADDR && is_taken(c, t, false, true) && !(p == NONE && c->kind[c->hi[t] + 1] == ';' && c->ini_ty[t] == NONE && !returns(c, t))) {
+        bool inner = false; // a conversion inside the parentheses
+        for (uint g = t; g != b; g = c->rc[g]) inner |= needs_code(value_type(c, c->rc[g]), c->conv[c->rc[g]]);
+        if (!inner) { c->fold[i] = i == b ? F_XMM : F_XMM | F_GONE; return; }
+    }
+    uint q = c->hi[t] + 1, k = c->kind[q], e = c->enc[q];
     bool loop = k == ';' && e != NONE && c->kind[e] == '(' && c->aux2[e - 1] == q; // the condition of a for
     bool control = k == ')' && c->role[q] == N_SEP;
     uint head = control ? c->kind[c->match[q] - 1] : 0;
@@ -1206,15 +1256,14 @@ PASS(fold_nodes, S_TOK) {
         uint l = c->lc[b], as = c->conv[l] != TY_NONE ? c->conv[l] : value_type(c, l);
         if (tested && !(is_float(as) && (c->kind[b] == T_EQ || c->kind[b] == T_NE))) c->fold[i] = i == b ? F_FLAGS : F_FLAGS | F_GONE;
     } else if (i == t && p == NONE && c->ini_ty[t] == NONE && (r == N_CALL || r == N_ASSIGN || r == N_OPASSIGN || is_step(r))) {
-        bool returned = c->lo[t] && c->kind[c->lo[t] - 1] == K_RETURN;
-        if (!returned && ((k == ';' && !loop) || (k == ',' && c->role[q] == N_SEP) || (control && head == K_FOR))) c->fold[i] = F_UNUSED;
+        if (!returns(c, t) && ((k == ';' && !loop) || (k == ',' && c->role[q] == N_SEP) || (control && head == K_FOR))) c->fold[i] = F_UNUSED;
     }
 }
 
 PASS(frame_needs, S_TOK) {
     if (c->nocode[i] || c->role[i] <= N_SEP) return;
     uint f = c->fn[i] - 1;
-    if (!(c->fold[i] & F_GONE) && !direct_call(c, i)) atomic_max(ATOMIC(c->fn_slots[f]), c->sd[c->lo[i]] + 1);
+    if (!(c->fold[i] & (F_GONE | F_XMM)) && !direct_call(c, i)) atomic_max(ATOMIC(c->fn_slots[f]), c->sd[c->lo[i]] + 1);
     if (c->role[i] == N_CALL) atomic_max(ATOMIC(c->fn_args[f]), c->aux[i] + by_address(c, c->ty[i]));
 }
 
