@@ -33,6 +33,11 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 [examples/cube.c](examples/cube.c) is a longer one: a spinning 3D cube drawn with text, which Clang compiles too.
 
+[examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows and reflections. Built with arccc and with Clang, it writes
+exactly the same image:
+
+![A pyramid of spheres, from matt at the bottom to a mirror at the top](docs/spheres.png)
+
 ## Status
 
 C99 is the default. `-std=c11` adds the language features of C11, including `_Generic`. `-std=c23` adds those of C23: its literals,
