@@ -29,12 +29,27 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Token { pub kind: u8, pub pos: u32, pub len: u16 }
 
+/// The version of C to compile.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Std { #[default] C99, C11, C17, C23 }
+
+impl Std {
+    /// As in `-std=c23`.
+    pub fn named(name: &str) -> Option<Std> {
+        Some(match name { "c99" => Std::C99, "c11" => Std::C11, "c17" | "c18" => Std::C17, "c23" | "c2x" => Std::C23, _ => return None })
+    }
+    fn version(self) -> &'static str { match self { Std::C99 => "199901L", Std::C11 => "201112L", Std::C17 => "201710L", Std::C23 => "202311L" } }
+    /// STD_... in kernels/program.h.
+    fn code(self) -> u32 { match self { Std::C99 => 0, Std::C11 | Std::C17 => 1, Std::C23 => 2 } }
+}
+
 /// Where headers come from, and macros defined on the command line.
 #[derive(Clone, Default)]
 pub struct Options {
     pub include_dirs: Vec<PathBuf>,
     /// NAME or NAME=VALUE.
     pub defines: Vec<String>,
+    pub std: Std,
     /// Leaves out arccc's own C library headers, which are otherwise searched last.
     pub no_builtin_headers: bool,
 }
@@ -44,7 +59,7 @@ type Request = (u32, u32, Vec<u8>);
 
 /// Every file of a compilation. The first two are the built-in macros and the
 /// command line. Then come the sources, then headers as the GPU asks for them.
-struct Files { list: Vec<Source>, units: usize, includes: Vec<Vec<(u32, Vec<u8>, Option<u32>)>>, by_name: HashMap<String, u32> }
+struct Files { list: Vec<Source>, units: usize, includes: Vec<Vec<(u32, Vec<u8>, Option<u32>)>>, by_name: HashMap<String, u32>, std: Std }
 
 const FIXED_FILES: usize = 2;
 
@@ -56,11 +71,11 @@ impl Files {
             line += &format!("#define {name} {value}\n");
         }
         let mut list = vec![
-            Source { name: "<built-in>".into(), bytes: include_bytes!("../kernels/predef.h").to_vec() },
+            Source { name: "<built-in>".into(), bytes: format!("#define __STDC_VERSION__ {}\n{}", options.std.version(), include_str!("../kernels/predef.h")).into_bytes() },
             Source { name: "<command line>".into(), bytes: line.into_bytes() },
         ];
         list.extend_from_slice(sources);
-        Files { includes: vec![vec![]; list.len()], units: sources.len(), by_name: HashMap::new(), list }
+        Files { includes: vec![vec![]; list.len()], units: sources.len(), by_name: HashMap::new(), std: options.std, list }
     }
 
     fn add(&mut self, key: String, name: String, bytes: Vec<u8>) {
@@ -119,11 +134,11 @@ fn local_date() -> String {
 /// Files joined into one buffer, plus tables describing them.
 #[derive(Default)]
 struct Input { raw: Vec<u8>, names: Vec<u8>, raw_off: Vec<u32>, name_off: Vec<u32>, name_len: Vec<u32>,
-    units: Vec<u32>, inc_first: Vec<u32>, inc_count: Vec<u32>, inc: [Vec<u32>; 4] }
+    units: Vec<u32>, inc_first: Vec<u32>, inc_count: Vec<u32>, inc: [Vec<u32>; 4], std: Std }
 
 impl Input {
     fn new(files: &Files) -> Self {
-        let mut t = Input { units: (0..files.units as u32).map(|u| u + FIXED_FILES as u32).collect(), ..Default::default() };
+        let mut t = Input { units: (0..files.units as u32).map(|u| u + FIXED_FILES as u32).collect(), std: files.std, ..Default::default() };
         for (s, includes) in files.list.iter().zip(&files.includes) {
             t.raw_off.push(t.raw.len() as u32);
             t.name_off.push(t.names.len() as u32);
@@ -183,7 +198,7 @@ impl Input {
             p.add(name, gpu.upload(words)?);
         }
         p.allocate(TABLES)?;
-        p.one("link_init", "link")?;
+        p.one("link_init", &format!("link {}", self.std.code()))?;
         Ok(p)
     }
 }
@@ -199,11 +214,11 @@ fn lex(p: &mut Pipe) -> Result<()> {
     p.run(FILE, "splice_files", "st raw raw_first raw_off file_off")?;
 
     p.one("lex_counts", "st")?;
-    p.run(CHUNK, "lex_func", "st src func")?;
+    p.run(CHUNK, "lex_func", "st src func link")?;
     resolve(p, "entry")?;
-    p.run(CHUNK, "lex_skip", "st src entry func")?;
+    p.run(CHUNK, "lex_skip", "st src entry func link")?;
     resolve(p, "skip")?;
-    p.run(CHUNK, "lex_mark", "st src entry skip mark starts")?;
+    p.run(CHUNK, "lex_mark", "st src entry skip mark starts link")?;
     p.scan(CHUNK, LEX, "starts", "starts")?;
     p.run(LEX, "fits", "st")?; // stops here if the token tables are too small
     p.recheck();
@@ -299,8 +314,8 @@ impl Compiler {
 
     /// Runs only the lexer. For tests and `--tokens`. Positions refer to the
     /// source after line splicing. End-of-file tokens are left out.
-    pub fn tokens(&self, sources: &[Source]) -> Result<Vec<Token>> {
-        let files = Files { list: sources.to_vec(), units: 0, includes: vec![vec![]; sources.len()], by_name: HashMap::new() };
+    pub fn tokens(&self, sources: &[Source], std: Std) -> Result<Vec<Token>> {
+        let files = Files { list: sources.to_vec(), units: 0, includes: vec![vec![]; sources.len()], by_name: HashMap::new(), std };
         let input = Input::new(&files);
         let mut caps = [0; SLOTS];
         input.guess(&mut caps);

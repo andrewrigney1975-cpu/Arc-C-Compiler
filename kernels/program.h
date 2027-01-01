@@ -60,6 +60,9 @@ enum {
 #define L_BSS 11
 #define L_END 12
 #define L_LEX 13    // tokens that came from files
+#define L_STD 14    // which C: STD_...
+
+enum { STD_C99, STD_C11, STD_C23 }; // C17 counts as C11; must match src/compile.rs
 
 // ---- Pass definitions --------------------------------------------------------
 // PASS(name, slot) { body } runs the body for each row `i` of `slot`.
@@ -119,6 +122,16 @@ inline bool spliced_out(global const uchar *raw, uint n, uint i) {
     if (c == '\\') return (i + 1 < n && raw[i + 1] == '\n') || (i + 2 < n && raw[i + 1] == '\r' && raw[i + 2] == '\n');
     if (c == '\n') return (i >= 1 && raw[i - 1] == '\\') || (i >= 2 && raw[i - 1] == '\r' && raw[i - 2] == '\\');
     return false;
+}
+
+// Value of a digit in any base, or 99.
+inline uint digit_value(uchar ch) {
+    uchar low = ch | 32;
+    return ch >= '0' && ch <= '9' ? ch - '0' : low >= 'a' && low <= 'f' ? low - 'a' + 10 : 99;
+}
+// Is s[i] a ' with digits of this base on both sides? The lexer allows it only in C23.
+inline bool separator(global const uchar *s, uint i, uint end, uint base) {
+    return s[i] == '\'' && i + 1 < end && digit_value(s[i - 1]) < base && digit_value(s[i + 1]) < base;
 }
 
 inline bool same_text(global const uchar *src, uint a, uint b, uint len) {

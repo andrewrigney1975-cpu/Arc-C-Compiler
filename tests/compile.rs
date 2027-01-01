@@ -146,14 +146,14 @@ fn tokens_survive_every_chunk_alignment() {
     // Slides awkward text across the 256-byte chunk and 64 KB region edges.
     let c = Compiler::new().unwrap();
     let text = "a>>=b...1.5e+3 .5 L\"q\\\"/*\" /*\"*/ x+++++y %:%: '\\'' ..5 //z\n->";
-    let base = c.tokens(&[src("t.c", text)]).unwrap();
+    let base = c.tokens(&[src("t.c", text)], Std::C99).unwrap();
     let texts: Vec<_> = base.iter().map(|t| &text[t.pos as usize..][..t.len as usize]).collect();
     let want = ["a", ">>=", "b", "...", "1.5e+3", ".5", "L\"q\\\"/*\"", "x", "++", "++", "+", "y", "%:%:", "'\\''", ".", ".5", "->"];
     assert_eq!(texts, want);
     for edge in [256, 65536] {
         for shift in 0..=text.len() {
             let pad = edge - shift;
-            let got = c.tokens(&[src("t.c", &(" ".repeat(pad) + text))]).unwrap();
+            let got = c.tokens(&[src("t.c", &(" ".repeat(pad) + text))], Std::C99).unwrap();
             let want: Vec<_> = base.iter().map(|t| Token { pos: t.pos + pad as u32, ..*t }).collect();
             assert_eq!(got, want, "pad {pad}");
         }
@@ -172,4 +172,31 @@ fn large_inputs_grow_tables_and_stay_deterministic() {
     // An error at the very end must still get the right line and column.
     let text: String = (0..300_000).map(|i| format!("int f{i}(){{return 1;}}\n")).collect::<String>() + "int g(){return +;}";
     assert_eq!(c.compile(&[src("big.c", &text)]).unwrap(), Outcome::Errors("big.c:300001:17: error: expected an expression before ';'\n".into()));
+}
+
+#[test]
+fn newer_c_needs_the_option() {
+    let c = Compiler::new().unwrap();
+    let error = |std, text: &str| match c.compile_with(&[src("t.c", text)], &Options { std, ..Default::default() }).unwrap() {
+        Outcome::Errors(e) => e.trim_end().to_owned(),
+        Outcome::Executable(_) => String::new(),
+    };
+    for (text, old, new) in [
+        ("int main(void){return 0b11;}", "t.c:1:23: error: invalid numeric constant '0b11'", ""),
+        ("int main(void){return 1'000;}", "t.c:1:30: error: expected '}' before 'end of file'", ""),
+        ("#if 1\n#elifdef X\n#endif\nint main(void){return 0;}", "t.c:2:2: error: unknown directive 'elifdef'", ""),
+        ("#warning\nint main(void){return 0;}", "t.c:1:2: error: unknown directive 'warning'", ""),
+        ("#ifdef __has_include\n#error\n#endif\nint main(void){return 0;}", "", "t.c:2:1: error: #error"),
+        ("#define f(...) __VA_OPT__(1)\nint main(void){return f(1);}", "t.c:2:23: error: '__VA_OPT__' is not declared", ""),
+        ("int main(void){return 1''0;}", "t.c:1:24: error: expected ';' before ''''", "t.c:1:24: error: expected ';' before ''''"),
+        ("int main(void){return 0x1'u;}", "t.c:1:30: error: expected '}' before 'end of file'", "t.c:1:23: error: invalid numeric constant '0x1'u'"),
+        ("int main(void){return 0b12;}", "t.c:1:23: error: invalid numeric constant '0b12'", "t.c:1:23: error: invalid numeric constant '0b12'"),
+        ("#define f(...) __VA_OPT__(1\n", "error: undefined symbol 'main'", "t.c:1:27: error: invalid macro definition at '1'"),
+        ("#define f(...) __VA_OPT__(__VA_OPT__(1))\n", "error: undefined symbol 'main'", "t.c:1:27: error: invalid macro definition at '__VA_OPT__'"),
+        ("#if 1\n#else\n#elifdef X\n#endif", "error: undefined symbol 'main'", "t.c:3:2: error: 'elifdef' comes after #else"),
+    ] {
+        println!("{text}\n  C99: {}\n  C23: {}", error(Std::C99, text), error(Std::C23, text));
+        assert_eq!((error(Std::C99, text), error(Std::C23, text)), (old.into(), new.into()), "{text}");
+    }
+    assert_eq!(error(Std::C11, "int main(void){return sizeof u'a' == 2 ? 0b1 : 0;}"), "t.c:1:42: error: invalid numeric constant '0b1'");
 }

@@ -26,12 +26,13 @@ static bool number_value(constant Ctx *c, uint t, Value *out) {
     if (c->src[i] == '0') {
         base = 8;
         if (i + 1 < end && (c->src[i + 1] | 32) == 'x') { base = 16; i += 2; }
+        else if (i + 1 < end && (c->src[i + 1] | 32) == 'b' && c->link[L_STD] == STD_C23) { base = 2; i += 2; }
     }
     ulong v = 0;
     uint digits = 0;
     for (; i < end; i++, digits++) {
-        uint x = c->src[i] - '0';
-        if (x > 9) { x = (c->src[i] | 32) - 'a' + 10; if (x < 10 || x > 15) break; }
+        if (digits && separator(c->src, i, end, base)) continue;
+        uint x = digit_value(c->src[i]);
         if (x >= base) break;
         v = v * base + x;
     }
@@ -49,8 +50,10 @@ static bool number_value(constant Ctx *c, uint t, Value *out) {
 
 static bool char_value(constant Ctx *c, uint t, Value *out) {
     uint i = c->lpos[t], end = i + c->llen[t] - 1;
-    bool wide = c->src[i] == 'L';
-    i += wide + 1;
+    uchar p = c->src[i];
+    bool wide = p == 'L' || (p == 'u' && c->src[i + 1] != '8'), utf32 = p == 'U', utf8 = p == 'u' && !wide;
+    while (c->src[i] != '\'') i++;
+    i++;
     uint v = 0, n = 0;
     while (i < end) {
         uint x = c->src[i++];
@@ -68,9 +71,10 @@ static bool char_value(constant Ctx *c, uint t, Value *out) {
                 }
             } else x = x == 'n' ? '\n' : x == 't' ? '\t' : x == 'r' ? '\r' : x == 'a' ? 7 : x == 'b' ? 8 : x == 'f' ? 12 : x == 'v' ? 11 : x;
         }
-        v = wide ? x & 0xffff : v << 8 | (x & 255);
+        v = utf32 ? x : wide ? x & 0xffff : v << 8 | (x & 255);
         n++;
     }
+    wide |= utf32 | utf8;
     out->v = wide ? v : n == 1 ? (ulong)(long)(char)v : (ulong)(long)(int)v;
     out->is_unsigned = wide;
     out->bad = false;
@@ -238,8 +242,18 @@ static bool expand_short(constant Ctx *c, uint unit, uint at, uint end, Short *o
     return good && done && out->n;
 }
 
+constant struct { char name[13]; uint since; } attributes[6] = {
+    {"deprecated", 201904}, {"fallthrough", 201910}, {"maybe_unused", 202106}, {"nodiscard", 202003}, {"noreturn", 202202}, {"_Noreturn", 202202},
+};
+static uint attribute_value(constant Ctx *c, uint t) {
+    uint at = c->lpos[t], n = c->llen[t];
+    if (n > 4 && c->src[at] == '_' && c->src[at + 1] == '_' && c->src[at + n - 1] == '_') { at += 2; n -= 4; } // __name__
+    for (uint i = 0; i < 6; i++) if (text_is(c->src, at, n, attributes[i].name)) return attributes[i].since;
+    return 0;
+}
+
 // Evaluates an expanded condition. Returns 0 or an error, with its token in *etok.
-static uint evaluate(constant Ctx *c, uint unit, const Short *s, uint x, bool *result, uint *etok) {
+static uint evaluate(constant Ctx *c, uint unit, const Short *s, uint x, uint file, bool *result, uint *etok) {
     Value v[NEST];
     uint op[NEST], nv = 0, no = 0;
     bool operand = true; // one is expected next
@@ -252,9 +266,35 @@ static uint evaluate(constant Ctx *c, uint unit, const Short *s, uint x, bool *r
             Value a = {0, false, false};
             if (c->lkind[t] == T_NUM) { if (!number_value(c, t, &a)) return E_CONDITION; }
             else if (k == T_CHR) { if (!char_value(c, t, &a)) return E_CONDITION; }
+            else if (c->link[L_STD] == STD_C23 && text_is(c->src, c->lpos[t], c->llen[t], "true")) a.v = 1;
             else if (c->lval[t] != NONE || k == T_ID) {
                 uint d = c->lval[t] == NONE ? NONE : macro_of(c, unit, c->lval[t], ANY_TIME);
-                if (d != NONE && c->dir_flags[d] >> 4 == MAGIC_DEFINED) {
+                uint magic = d == NONE ? 0 : c->dir_flags[d] >> 4;
+                if (magic >= MAGIC_HAS_INCLUDE) {
+                    if (!x || c->lkind[token_at(c, s, x)] != '(') return E_CONDITION;
+                    x = after(c, s, x);
+                    if (!x) return E_CONDITION;
+                    uint first = token_at(c, s, x), last = first, style = c->lkind[first], n = 1;
+                    x = after(c, s, x);
+                    bool name = magic == MAGIC_HAS_ATTRIBUTE;
+                    if (name ? c->lkind[first] == ')' : style != '<' && style != T_STR) return E_CONDITION;
+                    while (x && (name ? c->lkind[token_at(c, s, x)] != ')' : style == '<' && c->lkind[last] != '>')) {
+                        uint y = token_at(c, s, x);
+                        if (!name && y != last + 1) return E_CONDITION; // a header's name must be in one piece
+                        last = y;
+                        n++;
+                        x = after(c, s, x);
+                    }
+                    if (!x || c->lkind[token_at(c, s, x)] != ')') return E_CONDITION;
+                    x = after(c, s, x);
+                    if (name) a.v = n == 1 ? attribute_value(c, first) : 0;
+                    else {
+                        uint pos = c->lpos[first] + 1, len = (style == '<' ? c->lpos[last] : pos + c->llen[first] - 2) - pos;
+                        uint k = find_include(c, file, style == '<' ? '<' : '"', pos, len);
+                        if (k == NONE) ask_for(c, file, style == '<' ? '<' : '"', pos, len); // the walk runs again once it is known
+                        else a.v = c->inc_to[k] != NONE;
+                    }
+                } else if (magic == MAGIC_DEFINED) {
                     bool paren = x && c->lkind[token_at(c, s, x)] == '(';
                     if (paren) x = after(c, s, x);
                     uint name = x ? token_at(c, s, x) : 0;
@@ -405,7 +445,7 @@ PASS(walk, S_TU) {
         uint tok = c->dir_tok[d], end = c->dir_end[d], kind = c->dir_kind[d], from = end, next = d + 1, eval = 0;
         bool arriving = state == ARRIVING;
         state = ACTIVE;
-        if (c->dir_err[d] && (arriving || kind != PD_ELIF)) {
+        if (c->dir_err[d] && (arriving || !is_elif(kind) || c->dir_err[d] == E_ELSE)) {
             uint t = c->dir_etok[d];
             report(c, i, t, c->dir_err[d], c->lpos[t], c->llen[t]);
             state = FINISHED;
@@ -427,7 +467,7 @@ PASS(walk, S_TU) {
             case PD_DEFINE: add_event(c, i, c->lval[c->dir_name[d]], d); break;
             case PD_UNDEF: add_event(c, i, c->lval[c->dir_name[d]], NONE); break;
             case PD_ONCE: add_event(c, i, KEY_ONCE | file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), d); break;
-            case PD_IF: case PD_IFDEF: case PD_IFNDEF: case PD_ELIF: case PD_ELSE: case PD_ENDIF: {
+            case PD_IF: case PD_IFDEF: case PD_IFNDEF: case PD_ELIF: case PD_ELIFDEF: case PD_ELIFNDEF: case PD_ELSE: case PD_ENDIF: {
                 bool opens = kind == PD_IF || kind == PD_IFDEF || kind == PD_IFNDEF;
                 if (opens) open++;
                 else if (open == 0) {
@@ -450,7 +490,7 @@ PASS(walk, S_TU) {
                 }
                 bool yes = false;
                 if (kind == PD_IF || kind == PD_ELIF) { eval = 1; break; }
-                yes = (macro_of(c, i, c->lval[c->dir_name[d]], ANY_TIME) != NONE) == (kind == PD_IFDEF);
+                yes = (macro_of(c, i, c->lval[c->dir_name[d]], ANY_TIME) != NONE) == (kind == PD_IFDEF || kind == PD_ELIFDEF);
                 if (!yes) { next = c->dir_next[d]; from = c->dir_tok[next]; state = ARRIVING; }
                 break;
             }
@@ -496,7 +536,7 @@ PASS(walk, S_TU) {
                 if (e.err) { err = e.err; etok = e.etok ? e.etok : etok; }
                 else if (!e.done) err = E_MACRO_SIZE;
                 else if (kind == PD_PACK) err = e.out.head ? set_pack(c, i, stack + 2 * INCLUDE_DEPTH, &quick, e.out.head, &etok) : E_PACK;
-                else if (kind != PD_INCLUDE) err = evaluate(c, i, &quick, e.out.head, &yes, &etok);
+                else if (kind != PD_INCLUDE) err = evaluate(c, i, &quick, e.out.head, file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), &yes, &etok);
                 else {
                     uint t = e.out.head ? c->pool[e.out.head] & REF : 0;
                     err = E_INCLUDE_NAME;
@@ -528,8 +568,7 @@ PASS(walk, S_TU) {
             } else {
                 uint f = file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), to = NONE, k = find_include(c, f, style, pos, len);
                 if (k == NONE) { // go on without it, to find out what else is missing
-                    uint r = reserve(c, S_REQ, 1);
-                    if (fits_table(c, S_REQ, r, 1)) { c->req_from[r] = f; c->req_kind[r] = style; c->req_pos[r] = pos; c->req_len[r] = len; }
+                    ask_for(c, f, style, pos, len);
                 } else if ((to = c->inc_to[k]) == NONE || sp >= INCLUDE_DEPTH) {
                     report(c, i, tok, to == NONE ? E_INCLUDE : E_INCLUDE_DEPTH, pos, len);
                     state = FINISHED;

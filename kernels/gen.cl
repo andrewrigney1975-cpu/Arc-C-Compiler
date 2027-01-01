@@ -863,7 +863,7 @@ PASS(string_sizes, S_TOK) {
         Chars s = chars_begin(c, i);
         uint ch;
         while (chars_next(c, &s, &ch)) n++;
-        n = s.wide ? 2 * n + 2 : (n + 2) & ~1u;
+        n = (s.size * (n + 1) + 3) & ~3u;
     }
     c->t0[i] = n;
 }
@@ -883,7 +883,7 @@ static void write_value(global uchar *p, ulong v, uint n) { for (uint i = 0; i <
 
 static void write_chars(constant Ctx *c, uint t, global uchar *p, uint room) {
     Chars s = chars_begin(c, t);
-    uint ch, w = s.wide ? 2 : 1;
+    uint ch, w = s.size;
     for (; room >= w && chars_next(c, &s, &ch); room -= w, p += w) write_value(p, ch, w);
 }
 PASS(write_strings, S_TOK) {

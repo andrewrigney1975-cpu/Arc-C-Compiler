@@ -21,8 +21,9 @@ PASS(lex_flags, S_LEX) {
     c->l1[i] = i;
 }
 
-constant char directive_names[13][8] = {"define", "undef", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "pragma", "line", "ident"};
-constant uchar directive_kinds[13] = {PD_DEFINE, PD_UNDEF, PD_INCLUDE, PD_IF, PD_IFDEF, PD_IFNDEF, PD_ELIF, PD_ELSE, PD_ENDIF, PD_ERROR, PD_PRAGMA, PD_LINE, PD_NULL};
+constant char directive_names[16][9] = {"define", "undef", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "pragma", "line", "ident",
+                                           "elifdef", "elifndef", "warning"}; // these three since C23
+constant uchar directive_kinds[16] = {PD_DEFINE, PD_UNDEF, PD_INCLUDE, PD_IF, PD_IFDEF, PD_IFNDEF, PD_ELIF, PD_ELSE, PD_ENDIF, PD_ERROR, PD_PRAGMA, PD_LINE, PD_NULL, PD_ELIFDEF, PD_ELIFNDEF, PD_NULL};
 
 inline bool lex_is(constant Ctx *c, uint t, constant const char *s) { return text_is(c->src, c->lpos[t], c->llen[t], s); }
 
@@ -30,6 +31,7 @@ inline bool lex_is(constant Ctx *c, uint t, constant const char *s) { return tex
 // directive may be in a part that is skipped.
 PASS(dir_parse, S_DIR) {
     uint d = c->dir_tok[i], n = d + 1, kind = PD_OTHER, err = 0, etok = d, flags = 0, params = 0, name = NONE, body = n;
+    bool c23 = c->link[L_STD] == STD_C23;
     if (c->lkind[d] == T_EOF) {
         c->file_dir[file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[d])] = i;
         c->dir_kind[i] = PD_EOF;
@@ -42,10 +44,10 @@ PASS(dir_parse, S_DIR) {
     while (!(c->lflag[end] & LF_LINE)) end++;
     if (n == end) kind = PD_NULL;
     else if (c->lval[n] != NONE)
-        for (uint k = 0; k < 13; k++) if (lex_is(c, n, directive_names[k])) kind = directive_kinds[k];
+        for (uint k = 0; k < (c23 ? 16 : 13); k++) if (lex_is(c, n, directive_names[k])) kind = directive_kinds[k];
     if (kind == PD_OTHER) { err = E_DIRECTIVE; etok = n; }
     body = min(n + 1, end);
-    if (kind == PD_DEFINE || kind == PD_UNDEF || kind == PD_IFDEF || kind == PD_IFNDEF) {
+    if (kind == PD_DEFINE || kind == PD_UNDEF || kind == PD_IFDEF || kind == PD_IFNDEF || kind == PD_ELIFDEF || kind == PD_ELIFNDEF) {
         if (body == end || c->lval[body] == NONE) { err = E_MACRO_NAME; etok = body == end ? n : body; }
         else name = body++;
     } else if ((kind == PD_IF || kind == PD_ELIF) && body == end) { err = E_CONDITION; etok = n; }
@@ -80,10 +82,22 @@ PASS(dir_parse, S_DIR) {
             if (params > MAX_PARAMS) { err = E_MACRO; etok = name; }
             body = p;
         }
+        uint depth = 0; // in __VA_OPT__, 1 between its own parentheses
+        bool opened = false;
         for (uint b = body; b < end && !err; b++) {
             uint par = NO_PARAM;
             for (uint k = 0; k < params && c->lval[b] != NONE; k++)
                 if (dots && k == params - 1 ? lex_is(c, b, "__VA_ARGS__") : c->lval[b] == c->lval[first + 2 * k]) par = k;
+            if (c23 && flags & MF_VARIADIC && lex_is(c, b, "__VA_OPT__")) {
+                par = VA_OPT;
+                if (b + 2 < end && c->lkind[b + 2] != ')') flags |= MF_OPT; // as in Clang, an empty one evaluates nothing
+                if (opened || b + 1 == end || c->lkind[b + 1] != '(') { err = E_MACRO; etok = b; }
+                opened = true;
+            } else if (opened) {
+                if (c->lkind[b] == T_HASHHASH && depth == 1 && (c->lpar[b - 2] == VA_OPT || (b + 1 < end && c->lkind[b + 1] == ')'))) { err = E_MACRO; etok = b; }
+                if (c->lkind[b] == '(') depth++;
+                if (c->lkind[b] == ')' && --depth == 0) opened = false;
+            }
             c->lpar[b] = par;
             if (c->lkind[b] == T_HASHHASH) {
                 flags |= MF_PASTE;
@@ -91,9 +105,11 @@ PASS(dir_parse, S_DIR) {
             }
             if (flags & MF_FUNC && b > body && c->lkind[b - 1] == '#' && par == NO_PARAM) { err = E_MACRO; etok = b - 1; }
         }
+        if (opened && !err) { err = E_MACRO; etok = end - 1; }
         if (flags & MF_FUNC && !err && body < end && c->lkind[end - 1] == '#') { err = E_MACRO; etok = end - 1; }
         if (c->lpos[d] < c->file_off[1]) { // the built-in file
-            uint magic = lex_is(c, name, "__LINE__") ? MAGIC_LINE : lex_is(c, name, "__FILE__") ? MAGIC_FILE : lex_is(c, name, "defined") ? MAGIC_DEFINED : lex_is(c, name, "_Pragma") ? MAGIC_PRAGMA : 0;
+            uint magic = lex_is(c, name, "__LINE__") ? MAGIC_LINE : lex_is(c, name, "__FILE__") ? MAGIC_FILE : lex_is(c, name, "defined") ? MAGIC_DEFINED : lex_is(c, name, "_Pragma") ? MAGIC_PRAGMA
+                       : lex_is(c, name, "__has_include") ? MAGIC_HAS_INCLUDE : lex_is(c, name, "__has_c_attribute") ? MAGIC_HAS_ATTRIBUTE : 0;
             flags |= magic << 4;
         }
     }
@@ -112,7 +128,7 @@ PASS(dir_parse, S_DIR) {
 PASS(dir_keys, S_DIR) {
     uint k = c->dir_kind[i], level = c->dir_key[i] + 0x40000000;
     bool opens = k == PD_IF || k == PD_IFDEF || k == PD_IFNDEF;
-    c->dir_key[i] = opens ? level : k == PD_ELIF || k == PD_ELSE || k == PD_ENDIF ? level - 1 : NONE;
+    c->dir_key[i] = opens ? level : is_elif(k) || k == PD_ELSE || k == PD_ENDIF ? level - 1 : NONE;
 }
 
 // The next #elif, #else or #endif of the same group.
@@ -256,8 +272,7 @@ PASS(inc_scan, S_DIR) {
     } else return; // a macro, which only the walk can expand
     uint f = file_of(c->file_off, COUNT(c->st, S_FILE), pos);
     if (find_include(c, f, style, pos, len) != NONE) return;
-    uint r = reserve(c, S_REQ, 1);
-    if (fits_table(c, S_REQ, r, 1)) { c->req_from[r] = f; c->req_kind[r] = style; c->req_pos[r] = pos; c->req_len[r] = len; }
+    ask_for(c, f, style, pos, len);
 }
 
 // Asks the host for headers. Errors do not count until all of them are here.

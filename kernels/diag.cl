@@ -2,12 +2,13 @@
 #include "program.h"
 #include "position.h"
 
-kernel void link_init(global uint *link) {
+kernel void link_init(global uint *link, uint std) {
     link[L_ERRORS] = 0;
     link[L_MAIN] = NONE;
     link[L_ERROR] = 0;
     link[L_PENDING] = 0;
     link[L_LEX] = 0;
+    link[L_STD] = std;
 }
 
 // The passes below do nothing unless there was an error.

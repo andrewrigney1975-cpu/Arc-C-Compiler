@@ -16,19 +16,22 @@
 
 // Directives (dir_kind)
 enum { PD_OTHER, PD_EOF, PD_NULL, PD_DEFINE, PD_UNDEF, PD_INCLUDE, PD_IF, PD_IFDEF, PD_IFNDEF, PD_ELIF, PD_ELSE, PD_ENDIF, PD_ERROR,
-       PD_PRAGMA, PD_LINE, PD_ONCE, PD_PACK };
+       PD_PRAGMA, PD_LINE, PD_ONCE, PD_PACK, PD_ELIFDEF, PD_ELIFNDEF };
+inline bool is_elif(uint k) { return k == PD_ELIF || k == PD_ELIFDEF || k == PD_ELIFNDEF; }
 // Macros (dir_flags)
 #define MF_FUNC 1
 #define MF_VARIADIC 2
 #define MF_PASTE 4
+#define MF_OPT 8 // has __VA_OPT__
 // Macros of the built-in file 0 whose value is computed: flags >> 4
-enum { MAGIC_NONE, MAGIC_LINE, MAGIC_FILE, MAGIC_DEFINED, MAGIC_PRAGMA };
+enum { MAGIC_NONE, MAGIC_LINE, MAGIC_FILE, MAGIC_DEFINED, MAGIC_PRAGMA, MAGIC_HAS_INCLUDE, MAGIC_HAS_ATTRIBUTE };
 
 // Keys in the macro table that are not names
 #define KEY_ONCE 0x80000000 // | file
 #define KEY_LINE 0xc0000000
 
 #define NO_PARAM 0xffff
+#define VA_OPT 0xfffe // lpar of __VA_OPT__
 #define MAC_EMPTY 0xffffffffffffffffUL
 #define ANY_TIME 0xffffffff
 
@@ -81,7 +84,7 @@ enum { FR_PARENT, FR_MACRO, FR_KIND, FR_AT, FR_END, FR_FIRST, FR_SPACE, FR_PLACE
 enum { IS_RANGE, IS_LIST, IS_STOP };
 // Invocation being collected or expanded, followed by four words per parameter:
 // raw list, its length, expanded list, its length.
-enum { IV_PARENT, IV_DIR, IV_NAME, IV_PLACE, IV_ARGS, IV_ELIDED, IV_HEAD, IV_TAIL, IV_N, IV_NEED, IV_NEXT = IV_NEED + 4, IV_PARAMS };
+enum { IV_PARENT, IV_DIR, IV_NAME, IV_PLACE, IV_ARGS, IV_ELIDED, IV_HEAD, IV_TAIL, IV_N, IV_NEED, IV_NEXT = IV_NEED + 4, IV_OPT, IV_PARAMS }; // IV_OPT: __VA_OPT__ is settled
 #define MAX_PARAMS 127
 
 enum { EX_EXPAND, EX_COLLECT, EX_PREPARE };
@@ -98,10 +101,24 @@ typedef struct {
     List out, raw;     // finished tokens, and the argument being collected
     uint place;        // of the token read last
     uint space;        // an empty expansion passes its white space on
-    uint defined;      // after `defined` in a directive: 1, or 2 inside its parentheses
+    uint defined;      // operand of `defined` or a __has_ macro in a directive: OP_...
     uint done, err, etok;
     uint work;         // memory steps in this pass, so that no pass runs for long
 } Ex;
+
+// Operands that are not expanded, by what comes next
+enum { OP_NONE, OP_DEFINED, OP_NAME, OP_INCLUDE, OP_ATTRIBUTE, OP_HEADER, OP_IN_HEADER, OP_IN_ATTRIBUTE };
+inline uint next_operand(uint state, uint k) {
+    switch (state) {
+        case OP_DEFINED: return k == '(' ? OP_NAME : OP_NONE;
+        case OP_INCLUDE: return k == '(' ? OP_HEADER : OP_NONE;
+        case OP_ATTRIBUTE: return k == '(' ? OP_IN_ATTRIBUTE : OP_NONE;
+        case OP_HEADER: return k == '<' ? OP_IN_HEADER : OP_NONE;
+        case OP_IN_HEADER: return k != '>' ? OP_IN_HEADER : OP_NONE;
+        case OP_IN_ATTRIBUTE: return k != ')' ? OP_IN_ATTRIBUTE : OP_NONE;
+    }
+    return OP_NONE;
+}
 
 #define MAX_ARGUMENT 200000 // tokens or characters handled in one go
 #define E_POOL 0xffff // a table is full; not a source error
@@ -249,6 +266,7 @@ static uint token_kind(constant Ctx *c, uint at, uint n) {
     if (digit(a) || (a == '.' && digit(b))) {
         for (uint i = 1; i < n; i++) {
             uchar x = c->src[at + i], before = c->src[at + i - 1] | 32;
+            if (x == '\'' && c->link[L_STD] == STD_C23 && i + 1 < n && word(c->src[at + i + 1])) continue;
             if (!word(x) && x != '.' && !((x == '+' || x == '-') && (before == 'e' || before == 'p'))) return 0;
         }
         return T_NUM;
@@ -268,7 +286,9 @@ static uint paste(constant Ctx *c, Ex *e, uint a, uint b) {
     if (e->err) return a;
     if (total > 0xffff) { e->err = E_MACRO_SIZE; return a; }
     for (uint i = 0; i < total; i++) make_char(c, &m, c->src[i < n ? c->lpos[x] + i : c->lpos[y] + i - n]);
-    if (n == 1 && c->src[m.at] == 'L' && is_literal(c->lkind[y]) && c->src[c->lpos[y]] != 'L') kind = c->lkind[y];
+    uchar q = c->src[c->lpos[y]], p = c->src[m.at];
+    bool c11 = c->link[L_STD] != STD_C99, prefix = n == 1 ? p == 'L' || (c11 && (p == 'u' || p == 'U')) : n == 2 && c11 && p == 'u' && c->src[m.at + 1] == '8';
+    if (prefix && is_literal(c->lkind[y]) && (q == '"' || q == '\'')) kind = c->lkind[y];
     else kind = is_literal(c->lkind[x]) || is_literal(c->lkind[y]) ? 0 : token_kind(c, m.at, total);
     if (!kind) { e->err = E_PASTE; return a; }
     return make_token(c, e, &m, kind) | (a & F_SPACE);
@@ -339,12 +359,58 @@ static uint make_literal(constant Ctx *c, Ex *e, uint list, uint magic) {
 static List substitute(constant Ctx *c, Ex *e, uint dir, uint inv) {
     uint from = c->dir_body[dir], end = c->dir_end[dir], params = c->dir_par[dir];
     bool func = inv != 0, space = false;
-    List r = {0, 0, 0};
-    for (uint b = from; b < end && !e->err; b++) {
+    List r = {0, 0, 0}, outer = r;
+    // __VA_OPT__(...) supplies its contents only if there are variable arguments. In between,
+    // `close` is its last parenthesis. After # its contents are collected on their own.
+    uint b = from, close = 0, open = 0, before = 0, glue = 0, chain = 0; // chain: tokens before the first operand of the current ##
+    bool blank_head = false, blank_tail = false; // its first or last token is an empty argument
+    bool quoted = false, quoted_space = false, any = c->dir_flags[dir] & MF_OPT && c->pool[inv + IV_PARAMS + 4 * (params - 1) + 2];
+  more:
+    for (; b < end && !e->err; b++) {
         uint k = c->lkind[b];
         bool after_paste = b > from && c->lkind[b - 1] == T_HASHHASH, before_paste = b + 1 < end && c->lkind[b + 1] == T_HASHHASH;
         bool pasting = after_paste && r.tail && c->pool[r.tail] & F_PASTE;
         if (b > from && !after_paste && c->lflag[b] & LF_SPACE) space = true;
+        if (!after_paste && k != T_HASHHASH) chain = r.n;
+        bool quote = func && k == '#' && c->lpar[b + 1] == VA_OPT, leave = close && b == close;
+        if (quote || (func && c->lpar[b] == VA_OPT)) {
+            b += quote;
+            open = b;
+            before = r.n;
+            glue = open > from && c->lkind[open - 1] == T_HASHHASH && r.tail && c->pool[r.tail] & F_PASTE ? r.tail : 0;
+            blank_head = blank_tail = false;
+            close = b + 2;
+            bool inner = false; // white space in contents left out still counts
+            for (uint depth = 0;; close++) {
+                inner |= c->lflag[close] & LF_SPACE && c->lkind[close - 1] != T_HASHHASH;
+                if (c->lkind[close] == ')' && !depth--) break;
+                depth += c->lkind[close] == '(';
+            }
+            quoted = quote;
+            if (quote) { outer = r; r.head = r.tail = r.n = 0; quoted_space = space; space = false; }
+            space |= inner && !any;
+            b = any ? b + 1 : close;
+            leave = !any;
+            if (!leave) continue;
+        }
+        if (leave) {
+            if (quoted) break;
+            close = 0;
+            if (r.n != before) { // ## next to an empty argument joins nothing
+                if (blank_head && glue) {
+                    uint x = c->pool[glue + 2], y = c->pool[glue + 1];
+                    if (x) c->pool[x + 1] = y; else r.head = y;
+                    c->pool[y + 2] = x;
+                    r.n--;
+                }
+                if (blank_tail && b + 1 < end && c->lkind[b + 1] == T_HASHHASH) b++;
+                continue;
+            }
+            // Without contents it behaves like an empty argument.
+            if (b + 1 < end && c->lkind[b + 1] == T_HASHHASH) b++;
+            else if (glue) pop_last(c, &r);
+            continue;
+        }
         if (func && k == '#') {
             b++;
             append(c, e, &r, make_literal(c, e, c->pool[inv + IV_PARAMS + 4 * c->lpar[b]], MAGIC_NONE) | (space ? F_SPACE : 0));
@@ -359,6 +425,7 @@ static List substitute(constant Ctx *c, Ex *e, uint dir, uint inv) {
         }
         bool plain = !after_paste && !before_paste;
         uint arg = c->pool[inv + IV_PARAMS + 4 * p + (plain ? 2 : 0)];
+        if (close && !arg) { blank_head |= plain && b == open + 2; blank_tail |= b + 1 == close && r.n == chain; }
         if (!plain && !arg) {
             if (before_paste) { b++; continue; } // an empty operand takes the operator with it
             if (pasting) pop_last(c, &r);
@@ -384,7 +451,29 @@ static List substitute(constant Ctx *c, Ex *e, uint dir, uint inv) {
         c->pool[x] = paste(c, e, c->pool[x], c->pool[y]);
         c->pool[x + 1] = c->pool[y + 1];
     }
+    if (quoted && !e->err) {
+        uint made = make_literal(c, e, r.head, MAGIC_NONE);
+        r = outer;
+        append(c, e, &r, made | (quoted_space ? F_SPACE : 0));
+        quoted = false;
+        close = 0;
+        b++;
+        goto more;
+    }
     return r;
+}
+
+// Notes which arguments of invocation v are needed in expanded form: those used outside
+// __VA_OPT__, or else those used inside only.
+static void need_arguments(constant Ctx *c, uint v, uint dir, bool inside) {
+    uint params = c->dir_par[dir], from = c->dir_body[dir], end = c->dir_end[dir], depth = 0, mask[4] = {0, 0, 0, 0};
+    for (uint b = from; b < end; b++) {
+        uint p = c->lpar[b], k = c->lkind[b], before = b > from ? c->lkind[b - 1] : 0;
+        if (p == VA_OPT) { depth = 1; b++; continue; }
+        if (depth) depth += (k == '(') - (k == ')');
+        if (p < params && (depth != 0) == inside && before != '#' && before != T_HASHHASH && (b + 1 == end || c->lkind[b + 1] != T_HASHHASH)) mask[p / 32] |= 1u << p % 32;
+    }
+    for (uint i = 0; i < 4; i++) c->pool[v + IV_NEED + i] = mask[i] & ~c->pool[v + IV_NEED + i];
 }
 
 // Handles one token of the current stream. Sets e->done at the end of the
@@ -411,7 +500,7 @@ static void expand_step(constant Ctx *c, Ex *e) {
         }
         uint k = c->lkind[t & REF], name = c->lval[t & REF], dir = NONE;
         bool busy = false;
-        if (name != NONE && !(t & F_FIXED) && !e->defined) dir = macro_of(c, e->unit, name, e->time);
+        if (name != NONE && !(t & F_FIXED) && (!e->defined || e->defined == OP_HEADER)) dir = macro_of(c, e->unit, name, e->time);
         if (dir != NONE && dir >= COUNT(c->st, S_DIR)) dir = NONE;
         if (dir != NONE && is_busy(c, e, dir)) { t |= F_FIXED; busy = true; }
         if (e->mode == EX_COLLECT) {
@@ -449,12 +538,14 @@ static void expand_step(constant Ctx *c, Ex *e) {
         }
         if (e->space) { t |= F_SPACE; e->space = 0; }
         uint flags = dir == NONE || busy ? 0 : c->dir_flags[dir], magic = flags >> 4;
+        if (e->defined == OP_HEADER && k != '<' && k != T_STR) e->defined = OP_NONE; // a macro that gives the name
         if (e->defined) { // the operand of `defined` stays as it is
-            e->defined = e->defined == 1 && k == '(' ? 2 : 0;
+            e->defined = next_operand(e->defined, k);
             append(c, e, &e->out, t | F_FIXED);
             return;
         }
-        if (magic == MAGIC_DEFINED) { if (!e->text) e->defined = 1; dir = NONE; }
+        if (magic == MAGIC_DEFINED) { if (!e->text) e->defined = OP_DEFINED; dir = NONE; }
+        else if (magic >= MAGIC_HAS_INCLUDE) { if (!e->text) e->defined = magic == MAGIC_HAS_INCLUDE ? OP_INCLUDE : OP_ATTRIBUTE; dir = NONE; }
         else if (magic && magic != MAGIC_PRAGMA) { append(c, e, &e->out, make_literal(c, e, 0, magic) | (t & F_SPACE)); return; }
         if (dir == NONE || busy || ((flags & MF_FUNC) && !before_paren(c, e))) { append(c, e, &e->out, t); return; }
         if (!(flags & MF_FUNC)) {
@@ -472,11 +563,8 @@ static void expand_step(constant Ctx *c, Ex *e) {
         e->inv = v;
         e->mode = EX_PREPARE;
         if (!(flags & MF_FUNC)) return;
-        for (uint b = c->dir_body[dir]; b < c->dir_end[dir]; b++) { // which arguments are needed in expanded form?
-            uint p = c->lpar[b], before = b > c->dir_body[dir] ? c->lkind[b - 1] : 0;
-            if (p != NO_PARAM && before != '#' && before != T_HASHHASH && (b + 1 == c->dir_end[dir] || c->lkind[b + 1] != T_HASHHASH))
-                c->pool[v + IV_NEED + p / 32] |= 1u << p % 32;
-        }
+        need_arguments(c, v, dir, false);
+        if (flags & MF_OPT) c->pool[v + IV_NEED + (params - 1) / 32] |= 1u << (params - 1) % 32;
         next_token(c, e, &t); // the parenthesis
         e->raw.head = e->raw.tail = e->raw.n = 0;
         e->depth = e->arg = 0;
@@ -487,6 +575,11 @@ static void expand_step(constant Ctx *c, Ex *e) {
     uint v = e->inv, dir = c->pool[v + IV_DIR], params = c->dir_par[dir], p = c->pool[v + IV_NEXT];
     while (p < params && !((c->pool[v + IV_NEED + p / 32] >> p % 32 & 1) && c->pool[v + IV_PARAMS + 4 * p])) p++;
     c->pool[v + IV_NEXT] = p;
+    if (p == params && c->dir_flags[dir] & MF_OPT && !c->pool[v + IV_OPT]) { // now it is known whether __VA_OPT__ counts
+        c->pool[v + IV_OPT] = 1;
+        if (c->pool[v + IV_PARAMS + 4 * (params - 1) + 2]) { need_arguments(c, v, dir, true); c->pool[v + IV_NEXT] = 0; }
+        return; // and comes back here
+    }
     e->mode = EX_EXPAND;
     if (p < params) {
         c->pool[v + IV_HEAD] = e->out.head;
@@ -516,4 +609,9 @@ inline uint find_include(constant Ctx *c, uint file, uint style, uint pos, uint 
         if (n == len) return k;
     }
     return NONE;
+}
+
+inline void ask_for(constant Ctx *c, uint file, uint style, uint pos, uint len) {
+    uint r = reserve(c, S_REQ, 1);
+    if (fits_table(c, S_REQ, r, 1)) { c->req_from[r] = file; c->req_kind[r] = style; c->req_pos[r] = pos; c->req_len[r] = len; }
 }

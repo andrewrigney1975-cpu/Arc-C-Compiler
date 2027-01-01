@@ -6,14 +6,12 @@
 // ---- Constants ---------------------------------------------------------------
 
 static ulong character(constant Ctx *c, uint t, uint *type) {
-    uint i = c->pos[t], end = i + c->len[t] - 1;
-    bool wide = c->src[i] == 'L';
-    i += wide + 1;
-    uint v = 0, n = 0;
-    for (; i < end; n++) v = v << 8 | (escaped(c->src, &i, end) & (wide ? 0xffff : 0xff));
-    if (n == 0) fail(c, t, E_CONST);
-    *type = wide ? TY_USHORT : TY_INT;
-    return wide ? v & 0xffff : n == 1 ? (ulong)(long)(char)v : (ulong)(long)(int)v;
+    Chars s = chars_begin(c, t);
+    uint v = 0, n = 0, ch;
+    for (; chars_next(c, &s, &ch); n++) v = s.size == 1 ? v << 8 | ch : ch;
+    if (n == 0 || (n > 1 && s.utf8)) fail(c, t, E_CONST);
+    *type = s.size == 4 ? TY_UINT : s.size == 2 ? TY_USHORT : s.utf8 ? TY_UCHAR : TY_INT;
+    return s.size > 1 || s.utf8 ? v : n == 1 ? (ulong)(long)(char)v : (ulong)(long)(int)v;
 }
 
 static bool fold(uint op, uint t, ulong a, ulong b, ulong *out) {
@@ -197,7 +195,7 @@ static void type_node(constant Ctx *c, uint t) {
             uint n = 1, ch;
             while (chars_next(c, &s, &ch)) n++;
             c->ty_kind[t] = R_ARRAY;
-            c->ty_child[t] = s.wide ? TY_USHORT : TY_CHAR;
+            c->ty_child[t] = s.size == 4 ? TY_UINT : s.size == 2 ? TY_USHORT : s.utf8 && c->link[L_STD] == STD_C23 ? TY_UCHAR : TY_CHAR;
             c->ty_n[t] = n;
             c->ty[t] = TY_REC + t;
             set_place(c, t, SYM_STR | t, 0);

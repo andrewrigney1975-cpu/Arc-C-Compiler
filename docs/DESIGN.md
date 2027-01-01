@@ -306,11 +306,15 @@ packing in force, and P4 copies it to every `{`. A struct uses the one at its ow
 - `, ## __VA_ARGS__` drops the comma if the variable arguments were left out.
 - `$` is allowed in names. Microsoft's headers need it.
 
+**C23.** `__VA_OPT__`, `__has_include`, `__has_c_attribute`, `#elifdef`, `#elifndef`, and `#warning` work from `-std=c23` on. Warnings are
+not printed. Arguments used only inside `__VA_OPT__` are expanded only if it has an effect, as in Clang. `__has_include` asks the host for a header like `#include` does.
+
 **Limits:**
 
 - Pragmas other than `once` and `pack` are ignored. `_Pragma` with `pack` is an error, because the walk never sees it.
 - A `#pragma pack` that Clang would ignore with a warning is an error. `push` nests 156 deep.
-- `__COUNTER__` and the `__has_...` family are not defined. Neither is in C99.
+- `__COUNTER__` is not defined. The `__has_...` family is, but only in C23.
+- `__has_include` and `__has_c_attribute` work only in `#if` and `#elif`, and a header's name must come from one macro.
 - One macro argument may have 200,000 tokens. A macro has at most 127 parameters.
 - Uses nested in arguments are first expanded separately and then again as part of the outer one. That is wasted work
   for deep nesting: 300 levels are refused as too long. Matching parentheses before P4 would avoid it.
@@ -455,11 +459,13 @@ correctly, but declare things with language extensions that the parser does not 
 | M7 | Preprocessor | Matches `clang -E` token by token on our corpus |
 | M8 | Large-scale tuning | 64 MiB compiles in one submission; results published |
 | M8.1 | `#pragma pack` | Random packed structs match Clang |
-| M9 | `-std=c23`, C11 features, and the simple C23 ones | Each feature matches Clang; C99 results unchanged |
+| M9.1 | `-std=`, C11 and C23 literals, C23 preprocessor | Random macros match `clang -E -std=c23` |
+| M9.2 | C11 and C23 declarations | Each feature matches Clang; C99 results unchanged |
+| M9.3 | `_Generic` | Matches Clang, including on `const` pointers |
 | M10 | `typeof`, `auto`, `constexpr`, `nullptr`, enums with a chosen type | Random programs using them match Clang |
 | M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
 
-M1 to M8.1 are done. M9 to M11 are planned:
+M1 to M9.1 are done. The rest of M9 to M11 is planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.

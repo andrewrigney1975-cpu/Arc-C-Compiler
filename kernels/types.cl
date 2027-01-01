@@ -14,7 +14,7 @@ static void type_context(constant Ctx *c, uint root) {
     if (want != NONE) {
         if (rec_kind(c, want) != R_ARRAY) { convert(c, root, want, before); return; }
         uint s = strip_groups(c, root);
-        if (c->role[s] != N_STR || c->ty_child[c->ty[s] - TY_REC] != plain_char(c->ty_child[want - TY_REC])) fail(c, before + 1, E_INIT);
+        if (c->role[s] != N_STR || plain_char(c->ty_child[c->ty[s] - TY_REC]) != plain_char(c->ty_child[want - TY_REC])) fail(c, before + 1, E_INIT);
         else if (c->ty_n[s] > c->ty_n[want - TY_REC] + 1) fail(c, before + 1, E_EXCESS);
         return;
     }

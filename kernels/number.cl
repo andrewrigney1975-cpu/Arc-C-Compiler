@@ -27,13 +27,14 @@ static ulong number(constant Ctx *c, uint t, uint *type, uint *err) {
     if (s[i] == '0') {
         base = 8;
         if (c->len[t] > 1 && (s[i + 1] | 32) == 'x') { base = 16; i += 2; }
+        else if (c->len[t] > 1 && (s[i + 1] | 32) == 'b' && c->link[L_STD] == STD_C23) { base = 2; i += 2; }
     }
     uint digits = 0;
     bool big = false;
     ulong v = 0;
     for (; i < end; i++, digits++) {
-        uchar ch = s[i], low = ch | 32;
-        uint d = ch >= '0' && ch <= '9' ? ch - '0' : low >= 'a' && low <= 'f' ? low - 'a' + 10 : 99;
+        if (digits && separator(s, i, end, base)) continue;
+        uint d = digit_value(s[i]);
         if (d >= base) break;
         if (v > (ULONG_MAX - d) / base) big = true;
         v = v * base + d;

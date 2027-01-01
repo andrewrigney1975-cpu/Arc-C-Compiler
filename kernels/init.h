@@ -63,7 +63,7 @@ static void level_step(constant Ctx *c, Level *l) {
 static bool text_array(constant Ctx *c, uint ty) {
     if (rec_kind(c, ty) != R_ARRAY) return false;
     uint t = c->ty_child[ty - TY_REC];
-    return t == TY_CHAR || t == TY_UCHAR || t == TY_USHORT;
+    return t == TY_CHAR || t == TY_UCHAR || t == TY_USHORT || t == TY_UINT; // what string literals consist of
 }
 
 // Assigns every expression of an initialiser a type and an offset within the

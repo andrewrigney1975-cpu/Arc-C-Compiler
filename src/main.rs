@@ -1,7 +1,7 @@
 use arccc::{compile::*, gpu::{Error, Gpu, Result, State, StatusBlock}, prims::*};
 use std::time::Instant;
 
-const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe] [-I DIR]... [-D NAME[=VALUE]]... [-nostdinc] [--time]
+const USAGE: &str = "usage: arccc FILE.c... [-o OUT.exe] [-I DIR]... [-D NAME[=VALUE]]... [-nostdinc] [-std=c99|c11|c17|c23] [--time]
        arccc -E FILE.c... [-o OUT] print the preprocessed tokens
        arccc --tokens FILE.c...   print the token table
        arccc bench                time the GPU primitives";
@@ -32,6 +32,7 @@ fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Er
             "--time" => time = true,
             "-nostdinc" => options.no_builtin_headers = true,
             "-E" => only_preprocess = true,
+            _ if a.starts_with("-std=") => options.std = Std::named(&a[5..]).ok_or(format!("unknown C version in {a}\n{USAGE}"))?,
             _ if a.starts_with("-I") || a.starts_with("-D") => {
                 let value = if a.len() > 2 { a[2..].to_owned() } else { it.next().ok_or(format!("{a} needs a value"))? };
                 if a.starts_with("-I") { options.include_dirs.push(value.into()) } else { options.defines.push(value) }
@@ -51,7 +52,7 @@ fn run(mut args: Vec<String>) -> std::result::Result<i32, Box<dyn std::error::Er
     compiler.set_profiling(time);
     if dump {
         let mut text = String::new();
-        for t in compiler.tokens(&sources)? { text += &format!("{} {} {}\n", t.kind, t.pos, t.len); }
+        for t in compiler.tokens(&sources, options.std)? { text += &format!("{} {} {}\n", t.kind, t.pos, t.len); }
         print!("{text}");
         return Ok(0);
     }

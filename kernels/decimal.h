@@ -49,10 +49,11 @@ static bool read_real(global const uchar *s, uint i, uint end, bool single, ulon
     num.n = 0;
     if (hex) i += 2;
     for (; i < end; i++) {
-        uchar ch = s[i], low = ch | 32;
+        uchar ch = s[i];
+        if (any && separator(s, i, end, base)) continue;
         if (ch == '.') { if (dot) return false; dot = true; continue; }
-        uint d = ch >= '0' && ch <= '9' ? ch - '0' : hex && low >= 'a' && low <= 'f' ? low - 'a' + 10 : 99;
-        if (d == 99) break;
+        uint d = digit_value(ch);
+        if (d >= base) break;
         any = true;
         if (used < MAX_DIGITS) {
             // Gather digits, and move them into num a word at a time.
@@ -75,7 +76,11 @@ static bool read_real(global const uchar *s, uint i, uint end, bool single, ulon
         if (i < end && (s[i] == '-' || s[i] == '+')) i++;
         if (i == end) return false;
         int e = 0;
-        for (; i < end && s[i] >= '0' && s[i] <= '9'; i++) e = min(e * 10 + s[i] - '0', 100000);
+        for (; i < end; i++) {
+            if (separator(s, i, end, 10)) continue;
+            if (digit_value(s[i]) > 9) break;
+            e = min(e * 10 + s[i] - '0', 100000);
+        }
         exp += neg ? -e : e;
     } else if (hex) return false; // hexadecimal constants need an exponent
     if (i != end) return false;
