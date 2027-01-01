@@ -403,10 +403,22 @@ leave the N bits are followed by a pair of shifts. Loads extend again, as anothe
 match Clang **[tested]**. `BITINT_MAXWIDTH` is 64, the least that C23 allows.
 
 **Initialisers.** One work-item walks each initialiser, including omitted braces and designators, and gives every value an
-offset and a type. This runs after all expressions are typed, and conversions to the target type follow it. At about 2 us per element
-that is too slow for large tables, so flat lists of numbers or pointers, with neither inner braces nor designators, are placed in parallel instead, by
-numbering their commas with a scan: a table of a million bytes takes 12 ms of GPU time in all, where one of 64,000 took 310 ms before **[tested]**.
-A very large table of structs, or one with designators, is still walked sequentially in one pass. Values may be numbers or addresses plus an offset.
+offset and a type. This runs after all expressions are typed, and conversions to the target type follow it. Values may be numbers or addresses plus an offset.
+
+That takes about 2 us per element, too long for big tables. So in lists of more than 16 elements each finds its own place:
+
+- Commas are numbered with a scan. For lists with braces or designators inside, every element points to the one before it, and the distances are
+  doubled 26 times, until each knows how far it is from the start or from the last designator.
+- Numbers, pointers and strings are then placed directly. An element with its own braces is walked by its own work-item. Without inner braces a
+  struct takes a fixed number of values, so every n-th element starts one.
+- Big lists inside elements wait for the next round. There are four, and a list nested deeper is walked with the one around it.
+- Designators that decide the size of an array are rows of the table of sizes, so they may use any constant.
+
+A table of 30,000 structs takes 7 ms of GPU time in all, in any of these forms **[tested]**. One that mixes structs with and without braces has no
+such pattern and is walked. That ends with an error after 250,000 steps, about half a second, as longer passes endanger the GPU.
+
+Of several values for the same place in a static object the last one counts. They are sorted by address to find it. Known gap: in
+`{[1] = {1, 2}, [1] = {3}}` the second list should replace the first one whole, but the 2 stays.
 
 ## 9. Code generation
 
@@ -501,7 +513,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M12.2 | `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, and the rest of `<wchar.h>` and `<wctype.h>` | Matches Clang, or independent checks where its library lacks them |
 | M12.3 | The missing library functions listed under M11 | As M12.2 |
 
-M0 to M11.3 are done:
+M0 to M12.1 are done:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.

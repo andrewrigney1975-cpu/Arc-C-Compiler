@@ -221,6 +221,8 @@ fn misplaced_tokens_are_errors() {
         ("int main(void) { return _Generic(1.0, int: 1); }", "1:34: error: no association in _Generic matches the type of '1.0'"),
         ("int main(void) { return _Generic(1, int: 1, signed: 2); }", "1:34: error: two associations in _Generic match the type of '1'"),
         ("int main(void) { return _Generic(1, int: ); }", "1:42: error: expected an expression before ')'"),
+        ("struct s { int a, b; } t[17] = {{1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}, {3, 4}}; int main(void) { return 0; }", "1:169: error: too many values in the initialiser at '{'"),
+        ("int t[] = {[-1] = 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}; int main(void) { return 0; }", "1:12: error: too many values in the initialiser at '['"),
         ("_BitInt(1) a; int main(void) { return 0; }", "1:9: error: a _BitInt has 1 to 64 bits, or at least 2 if it is signed; at '1'"),
         ("unsigned _BitInt(65) a; int main(void) { return 0; }", "1:18: error: a _BitInt has 1 to 64 bits, or at least 2 if it is signed; at '65'"),
         ("unsigned signed _BitInt(8) a; int main(void) { return 0; }", "1:17: error: expected a type before '_BitInt'"),

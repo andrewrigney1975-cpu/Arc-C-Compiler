@@ -232,20 +232,6 @@ PASS(ex_tree, S_TOK) {
     else c->rc[P] = i;
 }
 
-// A walk through an initialiser takes one work-item about 2 us per element, too long for a large
-// table. Flat ones, with neither inner braces nor designators, can do without: a scan over
-// commas numbers their elements. aux of an initialiser's `{` is 1 if it is not flat.
-inline bool in_list(constant Ctx *c, uint t) { uint e = c->enc[t]; return e != NONE && c->kind[e] == '{' && c->bk[e] == B_INIT; }
-PASS(flat_clear, S_TOK) {
-    uint k = c->kind[i];
-    c->t0[i] = k == ',' && c->role[i] == N_SEP && in_list(c, i);
-    if (k == '{' && c->bk[i] == B_INIT) c->aux[i] = 0;
-}
-PASS(flat_mark, S_TOK) {
-    uint k = c->kind[i];
-    if ((k == '{' || ((k == '.' || k == '[') && c->role[i] == N_SEP)) && in_list(c, i)) c->aux[c->enc[i]] = 1;
-}
-
 // Lets `=` find the variable it initialises.
 PASS(init_vars, S_DCL) {
     uint e = c->dcl_end[i];

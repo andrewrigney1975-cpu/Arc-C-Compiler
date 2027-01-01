@@ -336,7 +336,7 @@ impl Input {
             (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
-            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64),
+            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -347,7 +347,7 @@ impl Input {
     fn derive(caps: &mut [u32; SLOTS]) {
         let at = |s: u32| caps[s as usize] as usize;
         let tree = |n: usize| n / 15 + 16;
-        let (hist, t1, t2, t3) = (Sort::hist_len(at(BRK).max(at(DCL))), tree(at(TOK)), tree(at(DCL)), tree(at(DIR)));
+        let (hist, t1, t2, t3) = (Sort::hist_len(at(BRK).max(at(DCL)).max(at(DUP))), tree(at(TOK)), tree(at(DCL)), tree(at(DIR)));
         // The kernels size both hash tables from these capacities.
         let hash = |n: usize| (2 * n.max(32)).next_power_of_two();
         let (names, macros) = (hash(at(LEX)), hash(at(EVT)));
@@ -673,6 +673,24 @@ fn resolve_types(p: &mut Pipe) -> Result<()> {
 const ROUNDS: u32 = 24;
 const ROUNDS_C23: u32 = 64;
 
+/// Passes of `init_place` after the first. Must match kernels/types.cl.
+const LIST_PASSES: u32 = 8;
+/// Elements are numbered by doubling a distance this often. The result must end up in el_link0, so it is even.
+const JUMPS: u32 = 26;
+
+/// Numbers the elements of big initialiser lists.
+fn elements(p: &mut Pipe) -> Result<()> {
+    p.pass(TOK, "list_clear", 0)?;
+    p.pass(TOK, "list_mark", 0)?;
+    p.scan(TOK, TMP, "t0", "elem")?;
+    p.pass(TOK, "el_flag", 0)?;
+    p.compact(TOK, ELEM, "t2", "t1", "el_tok")?;
+    p.pass(ELEM, "el_init", 0)?;
+    for jump in 0..JUMPS { p.pass(ELEM, "el_jump", jump)?; }
+    p.pass(ELEM, "el_runs", 0)?;
+    p.pass(ELEM, "el_heads", 0)
+}
+
 fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     p.pass(TOK, "ex_roles", 0)?;
     p.scan(TOK, TMP, "t0", "tern")?;
@@ -684,9 +702,7 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     p.pass(TOK, "ex_tree", 0)?;
     p.compact(TOK, EXPR, "t2", "t1", "ex_tok")?;
     p.pass(DCL, "init_vars", 0)?;
-    p.pass(TOK, "flat_clear", 0)?;
-    p.pass(TOK, "flat_mark", 0)?;
-    p.scan(TOK, TMP, "t0", "elem")?;
+    elements(p)?;
     p.pass(TOK, "rec_flag", 0)?;
     p.compact(TOK, REC, "t2", "t1", "rec_tok")?;
     p.pass(DCL, "rec_clear", 0)?;
@@ -703,8 +719,7 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     checkpoint(p, false)?;
     p.pass(EXPR, "ex_types", 0)?;
     p.pass(DCL, "alignments", 0)?;
-    p.pass(TOK, "init_place", 0)?;
-    p.pass(TOK, "flat_place", 0)?;
+    for pass in 0..=LIST_PASSES { p.pass(TOK, "init_place", pass)?; }
     p.pass(EXPR, "ex_context", 0)?;
     p.pass(EXPR, "init_check", 0)?;
     checkpoint(p, false)
@@ -744,5 +759,12 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "data_places", 0)?;
     p.pass(TOK, "gen_code", 1)?;
     p.pass(TOK, "write_strings", 0)?;
+    p.pass(DCL, "dup_clear", 0)?;
+    p.pass(TOK, "dup_objects", 0)?;
+    p.pass(EXPR, "dup_flag", 0)?;
+    p.compact(EXPR, DUP, "ex_row", "ex_dup", "dup_ex")?;
+    p.pass(DUP, "dup_key", 0)?;
+    p.sort(DUP, HIST, TMP, "dup_key", "dup_ex", 32)?;
+    p.pass(DUP, "dup_drop", 0)?;
     p.pass(EXPR, "write_data", 0)
 }

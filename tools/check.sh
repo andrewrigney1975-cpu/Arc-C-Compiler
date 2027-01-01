@@ -17,6 +17,8 @@ rm -rf target/constants && python tools/constfuzz.py target/constants 40 "${2:-1
 python tools/cpu.py target/release/arccc.exe target/constants/*.c
 python tools/typefuzz.py target/inferred 40 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe target/inferred/*.c
+python tools/tablefuzz.py target/lists 40 "${2:-1}"
+python tools/cpu.py target/release/arccc.exe --c99 target/lists/*.c
 python tools/bitfuzz.py target/bits 40 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe target/bits/*.c
 cargo test --no-fail-fast

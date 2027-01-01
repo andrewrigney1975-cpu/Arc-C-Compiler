@@ -33,6 +33,7 @@
     X(E_EXCESS, "too many values in the initialiser at '%'") \
     X(E_INCOMPLETE, "the type of '%' is incomplete") \
     X(E_MEMBER, "no member named '%'") \
+    X(E_TOO_LONG, "this initialiser is too long for its shape at '%': give every element its own braces") \
     X(E_TOO_COMPLEX, "declaration is too complex at '%'") \
     X(E_NO_MAIN, "undefined symbol 'main'") \
     X(E_DIRECTIVE, "unknown directive '%'") \

@@ -927,6 +927,43 @@ PASS(data_places, S_DCL) {
     uint at = c->kind[c->dcl_end[i]] == '=' ? c->link[L_DATA] + c->dcl_data[i] : c->link[L_BSS] + c->dcl_bss[i], align = max(c->dcl_align[i], 1u);
     c->dcl_loc[i] = (at + align - 1) & ~(align - 1);
 }
+// Of several values for one place only the last counts: {[1] = 5, [1] = 6}. That takes a designator, so only objects with any
+// are looked at. t_bss is 1 for those.
+PASS(dup_clear, S_DCL) { c->t_bss[i] = 0; }
+PASS(dup_objects, S_TOK) {
+    if ((c->kind[i] != '[' && c->kind[i] != '.') || c->role[i] != N_SEP || !i || (c->kind[i - 1] != '{' && c->kind[i - 1] != ',' && c->kind[i - 1] != ']')) return;
+    uint t = c->enc[i];
+    if (t == NONE || c->kind[t] != '{' || c->bk[t] != B_INIT) return;
+    while (t && c->enc[t] != NONE && (c->kind[t - 1] != '=' || c->eroot[t - 1] == NONE || c->role[t - 1] != N_SEP) && c->kind[c->enc[t]] == '{' && c->bk[c->enc[t]] == B_INIT) t = c->enc[t];
+    if (t && c->kind[t - 1] == '=' && c->role[t - 1] == N_SEP && c->eroot[t - 1] != NONE) c->t_bss[c->eroot[t - 1]] = 1;
+}
+PASS(dup_flag, S_EXPR) {
+    uint t = c->ex_tok[i], own = c->ini_own[t];
+    c->ex_row[i] = i;
+    c->ex_dup[i] = c->ini_ty[t] != NONE && !(own & SYM_STR) && has_storage(c, own) && c->t_bss[own];
+}
+PASS(dup_key, S_DUP) { uint t = c->ex_tok[c->dup_ex[i]]; c->dup_key[i] = c->dcl_loc[c->ini_own[t]] + c->ini_off[t]; }
+typedef struct { ulong from, to; uint t; } Place; // in bits
+inline Place place_of(constant Ctx *c, uint i) {
+    uint t = c->ex_tok[c->dup_ex[i]], bits = c->ini_bits[t];
+    Place p = {8 * (ulong)c->dup_key[i] + (bits & 255), 0, t};
+    p.to = p.from + (bits ? bits >> 8 : 8 * size_of(c, c->ini_ty[t]));
+    return p;
+}
+// Rows are sorted by address, and in source order for each. Members of unions may overlap without starting together.
+PASS(dup_drop, S_DUP) {
+    Place p = place_of(c, i);
+    bool drop = false;
+    for (uint j = i + 1; !drop && j < COUNT(c->st, S_DUP) && 8 * (ulong)c->dup_key[j] < p.to; j++) {
+        Place q = place_of(c, j);
+        drop = q.t > p.t && q.from < p.to && p.from < q.to;
+    }
+    for (uint j = i, n = 0; !drop && j-- > 0 && n < 64 && c->dup_key[i] - c->dup_key[j] < 16; n++) {
+        Place q = place_of(c, j);
+        drop = q.t > p.t && q.from < p.to && p.from < q.to;
+    }
+    if (drop) c->ini_own[p.t] = SYM_STR; // write_data skips it
+}
 PASS(write_data, S_EXPR) {
     uint t = c->ex_tok[i], ty = c->ini_ty[t], own = c->ini_own[t];
     if (ty == NONE || (own & SYM_STR) || !has_storage(c, own)) return;

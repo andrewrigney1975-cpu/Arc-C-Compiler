@@ -47,50 +47,88 @@ PASS(ex_context, S_EXPR) {
     if (c->ty[root] != TY_NONE) type_context(c, root);
 }
 
-// Gives every initialising expression its place.
+// Gives every initialising expression its place. Pass 0 starts at the variables and compound literals, and leaves big lists
+// to the next pass. Odd passes look at those lists, and even ones place their elements, each with a work-item of its own.
+// Big lists inside them wait for the next odd pass. In the last passes there is no next one, so one walk goes through all.
+#define LAST_LIST_PASS 7 // src/compile.rs runs one more
 PASS(init_place, S_TOK) {
-    uint k = c->kind[i], ty, p, owner;
-    if (k == '=' && c->role[i] == N_SEP && c->eroot[i] != NONE) {
-        uint d = c->eroot[i];
-        if (c->dcl_kind[d] != D_VAR) { fail(c, i, E_UNEXPECTED); return; }
-        if (size_of(c, c->dcl_type[d]) == UNKNOWN) { fail(c, c->dcl_name[d], E_INCOMPLETE); return; }
-        ty = c->dcl_type[d];
-        p = i + 1;
-        owner = d;
-    } else if (c->role[i] == N_LITERAL) {
-        ty = c->dcl_type[literal_dcl(c, i)];
-        if (!c->fn[i] || c->func_tok[c->fn[i] - 1] > i || c->match[c->func_tok[c->fn[i] - 1]] < i) { fail(c, i, E_UNSUPPORTED); return; }
-        if (size_of(c, ty) == UNKNOWN) return;
-        p = c->match[i] + 1;
-        owner = SYM_STR | i;
-    } else return;
-    if (is_flat(c, p, ty)) return; // flat_place does it
+    uint k = c->kind[i], ty, owner;
     Work w = {NONE, NONE, 0};
     Walk q;
-    walk_begin(c, &q, ty, p);
+    if (!arg) {
+        uint p;
+        if (k == '=' && c->role[i] == N_SEP && c->eroot[i] != NONE) {
+            uint d = c->eroot[i];
+            if (c->dcl_kind[d] != D_VAR) { fail(c, i, E_UNEXPECTED); return; }
+            if (size_of(c, c->dcl_type[d]) == UNKNOWN) { fail(c, c->dcl_name[d], E_INCOMPLETE); return; }
+            ty = c->dcl_type[d];
+            p = i + 1;
+            owner = d;
+        } else if (c->role[i] == N_LITERAL) {
+            ty = c->dcl_type[literal_dcl(c, i)];
+            if (!c->fn[i] || c->func_tok[c->fn[i] - 1] > i || c->match[c->func_tok[c->fn[i] - 1]] < i) { fail(c, i, E_UNSUPPORTED); return; }
+            if (size_of(c, ty) == UNKNOWN) return;
+            p = c->match[i] + 1;
+            owner = SYM_STR | i;
+        } else return;
+        if (big_list(c, p)) { hand_over(c, p, ty, 0, owner, 1); return; }
+        walk_begin(c, &q, ty, 0, p);
+    } else if (arg & 1) {
+        if (!is_list(c, i) || c->ini_ty[i] == NONE || c->ini_bits[i] != arg) return;
+        ty = c->ini_ty[i];
+        owner = c->ini_own[i];
+        uint each, how = spread(c, i, ty, !(owner & SYM_STR) && has_storage(c, owner), q.s, &each);
+        if (how) {
+            c->aux2[i] = how == GROUP ? GROUP | each << 2 : how;
+            c->ini_bits[i] = arg + 1;
+            return;
+        }
+        walk_begin(c, &q, ty, c->ini_off[i], i);
+    } else {
+        uint list = element_of(c, i);
+        if (list == NONE || c->ini_ty[list] == NONE || c->ini_bits[list] != arg) return;
+        ty = c->ini_ty[list];
+        owner = c->ini_own[list];
+        uint off = c->ini_off[list], look = c->aux[list], how = c->aux2[list] & 3, each = c->aux2[list] >> 2, count = c->ty_n[ty - TY_REC];
+        uint row = has_rows(look) ? row_of(c, i) : 0, at = has_rows(look) ? c->el_ord0[row] : c->elem[i] - c->elem[list];
+        if (how == FLAT) {
+            uint root = c->eroot[init_end(c, i)], sub = c->ty_child[ty - TY_REC];
+            if (!((look & HAS_TEXT) && text_array(c, sub))) while (rec_kind(c, sub) == R_ARRAY) sub = c->ty_child[sub - TY_REC];
+            uint size = size_of(c, sub);
+            if (root == NONE) fail(c, i, E_EXPR);
+            else if ((ulong)at * size >= size_of(c, ty)) fail(c, i, E_EXCESS);
+            else {
+                c->ini_ty[root] = sub;
+                c->ini_off[root] = off + at * size;
+                c->ini_own[root] = owner;
+                c->ini_bits[root] = 0;
+            }
+            return;
+        }
+        if (how == GROUP) {
+            if (at % each) return;
+            at /= each;
+        } else {
+            uint head = c->el_link0[row], t = c->el_tok[head];
+            if (head != row && c->kind[t] == '[' && c->role[t] == N_SEP) { // counts from a designator, which reports its own mistakes
+                uint root = c->eroot[c->match[t]];
+                if (root == NONE || !is_num(c, root) || c->cval[root] >= count) return;
+                at += (uint)c->cval[root];
+            }
+        }
+        if (at >= count) { fail(c, i, E_EXCESS); return; }
+        walk_begin(c, &q, ty, off, list);
+        q.n = 1;
+        q.s[0].ty = ty;
+        q.s[0].off = off;
+        q.s[0].idx = at;
+        q.s[0].count = count;
+        q.s[0].end = c->match[list];
+        q.p = q.start = i;
+    }
+    uint later = (arg + 1) | 1;
+    q.later = later <= LAST_LIST_PASS ? later : 0;
     walk(c, &w, &q, ty, owner, true);
-}
-
-// The same for flat lists. Every element is found by the ',' or '}' after it.
-PASS(flat_place, S_TOK) {
-    uint k = c->kind[i], open = k == ',' ? c->enc[i] : k == '}' ? c->match[i] : NONE, ty, owner;
-    if (open == NONE || !open || c->kind[open] != '{' || c->bk[open] != B_INIT || c->aux[open] || (k == ',' && c->role[i] != N_SEP)) return;
-    if (c->kind[open - 1] == '=' && c->role[open - 1] == N_SEP && c->eroot[open - 1] != NONE) {
-        owner = c->eroot[open - 1];
-        if (c->dcl_kind[owner] != D_VAR) return;
-        ty = c->dcl_type[owner];
-    } else if (c->kind[open - 1] == ')' && c->role[c->match[open - 1]] == N_LITERAL) {
-        owner = SYM_STR | c->match[open - 1];
-        ty = c->dcl_type[literal_dcl(c, c->match[open - 1])];
-    } else return;
-    if (!is_flat(c, open, ty) || size_of(c, ty) == UNKNOWN || (k == '}' && c->kind[i - 1] == ',')) return;
-    uint root = c->eroot[i], at = c->elem[i] - c->elem[open], sub = c->ty_child[ty - TY_REC];
-    if (root == NONE) { fail(c, i, E_EXPR); return; }
-    if (at >= c->ty_n[ty - TY_REC]) { fail(c, c->lo[root], E_EXCESS); return; }
-    c->ini_ty[root] = sub;
-    c->ini_off[root] = at * size_of(c, sub);
-    c->ini_own[root] = owner;
-    c->ini_bits[root] = 0;
 }
 
 // Static objects need values known now.

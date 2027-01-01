@@ -8,6 +8,72 @@
 //   aux['{']  round in which a struct's layout was finished
 //   dcl_size  the same for enumerators
 
+// ---- Elements of initialiser lists ----
+
+PASS(list_clear, S_TOK) {
+    uint k = c->kind[i];
+    c->t0[i] = k == ',' && c->role[i] == N_SEP && c->enc[i] != NONE && is_list(c, c->enc[i]);
+    if (is_list(c, i)) c->aux[i] = c->ini_off[i] = c->ini_own[i] = c->ini_bits[i] = 0;
+}
+PASS(list_mark, S_TOK) {
+    uint list = element_of(c, i), p = i, look = 0;
+    if (c->role[i] == N_LITERAL) { // the lists around a compound literal's own
+        for (uint e = c->enc[i]; e != NONE; e = c->enc[e]) if (is_list(c, e)) { atomic_or(ATOMIC(c->aux[e]), HAS_LITERAL); break; }
+    }
+    if (list == NONE) return;
+    if (c->kind[p] == '.' && c->role[p] == N_SEP) look = IRREGULAR;
+    else if (c->kind[p] == '[' && c->role[p] == N_SEP) {
+        p = c->match[p] + 1;
+        look = c->kind[p++] == '=' ? HAS_INDEX : IRREGULAR;
+    }
+    if (!(look & IRREGULAR)) {
+        if (c->kind[p] == '{') {
+            look |= HAS_BRACES;
+            p = c->match[p] + 1;
+        } else {
+            while (c->kind[p] == '(' && c->pk[p] != P_TYPE) p++;
+            if (c->kind[p] == T_STR) {
+                look |= HAS_TEXT;
+                while (c->kind[p] == T_STR || c->kind[p] == ')') p++;
+            } else { look |= HAS_PLAIN; p = NONE; }
+        }
+        if (p != NONE && c->kind[p] != ',' && c->kind[p] != '}') look |= IRREGULAR;
+    }
+    atomic_or(ATOMIC(c->aux[list]), look);
+}
+PASS(el_flag, S_TOK) {
+    uint list = element_of(c, i);
+    c->t2[i] = i;
+    c->t1[i] = list != NONE && big_list(c, list) && has_rows(c->aux[list]);
+}
+// Every element points to the one before it, except the first and those with a designator, which point to themselves.
+PASS(el_init, S_ELEM) {
+    uint t = c->el_tok[i], list = element_of(c, t), to = i;
+    if (t - 1 != list && !(c->kind[t] == '[' && c->role[t] == N_SEP)) {
+        uint p = t - 2;
+        while (p != list && c->kind[p] != ',') p = (is_close(c->kind[p]) ? c->match[p] : p) - 1;
+        to = row_of(c, p + 1);
+    }
+    c->el_link0[i] = to;
+    c->el_ord0[i] = to != i;
+    c->el_run[i] = 0;
+}
+// Doubles the distance of the pointers, until all point to those.
+PASS(el_jump, S_ELEM) {
+    global uint *link = arg & 1 ? c->el_link1 : c->el_link0, *ord = arg & 1 ? c->el_ord1 : c->el_ord0;
+    uint to = link[i];
+    (arg & 1 ? c->el_link0 : c->el_link1)[i] = link[to];
+    (arg & 1 ? c->el_ord0 : c->el_ord1)[i] = ord[i] + ord[to];
+}
+PASS(el_runs, S_ELEM) { atomic_max(ATOMIC(c->el_run[c->el_link0[i]]), c->el_ord0[i]); }
+// ini_off of a list's `{` becomes the length found so far, and ini_own the number of designators to come.
+PASS(el_heads, S_ELEM) {
+    uint t = c->el_tok[i], list = element_of(c, t);
+    if (c->el_link0[i] != i) return;
+    if (c->kind[t] == '[' && c->role[t] == N_SEP) atomic_inc(ATOMIC(c->ini_own[list]));
+    else atomic_max(ATOMIC(c->ini_off[list]), c->el_run[i] + 1);
+}
+
 static uint open_array(constant Ctx *c, uint d) { // the '[' of `int a[]`, or NONE
     uint ty = c->dcl_type[d];
     if (rec_kind(c, ty) != R_ARRAY) return NONE;
@@ -19,7 +85,10 @@ PASS(rec_flag, S_TOK) {
     uint k = c->kind[i], flag = 0, d = NONE;
     c->t2[i] = i;
     if (c->ty_kind[i] == R_TYPEOF) flag = 1;
-    else if (k == '[' && c->ty_kind[i] == R_ARRAY && c->ty_n[i] == UNKNOWN && c->kind[i + 1] != ']') {
+    else if (k == '[' && c->ty_kind[i] != R_ARRAY && c->role[i] == N_SEP && element_of(c, i) != NONE) { // a designator that may decide a size
+        uint list = element_of(c, i), v = big_list(c, list) && has_rows(c->aux[list]) ? list_dcl(c, list) : NONE;
+        flag = v != NONE && open_array(c, v) != NONE;
+    } else if (k == '[' && c->ty_kind[i] == R_ARRAY && c->ty_n[i] == UNKNOWN && c->kind[i + 1] != ']') {
         flag = 1;
         c->aux[i] = 1;
     } else if (k == '{' && (c->bk[i] == B_STRUCT || c->bk[i] == B_ENUM)) flag = 1;
@@ -244,6 +313,17 @@ static uint type_of(constant Ctx *c, Work *w, uint t) {
     return DONE;
 }
 
+// The array of the designator at t reaches at least as far as the elements that count from it.
+static uint designator(constant Ctx *c, Work *w, uint t) {
+    long v;
+    uint list = element_of(c, t), run = c->el_run[row_of(c, t)];
+    if (int_constant(c, w, c->match[t], E_NOT_CONST, &v) == NEED) return NEED;
+    if (v < 0 || v > 0x7ffffff0L - run) { fail(c, t, E_EXCESS); v = 0; }
+    atomic_max(ATOMIC(c->ini_off[list]), (uint)v + run + 1);
+    atomic_dec(ATOMIC(c->ini_own[list]));
+    return DONE;
+}
+
 static uint array_size(constant Ctx *c, Work *w, uint t) {
     long v;
     if (int_constant(c, w, c->match[t], E_SIZE, &v) == NEED) return NEED;
@@ -271,16 +351,14 @@ static bool resolve_row(constant Ctx *c, uint t, uint round) {
         a = c->dcl_type[k == '=' ? c->eroot[t] : literal_dcl(c, c->match[t - 1])] - TY_REC;
         if (pending(c, c->ty_child[a], false, round)) return false;
         if (size_of(c, c->ty_child[a]) == UNKNOWN) { fail(c, t, E_INIT); return true; }
-        uint list = k == '=' ? t + 1 : t, close = c->match[list];
-        if (is_flat(c, list, a + TY_REC)) {
-            c->ty_n[a] = c->elem[close] - c->elem[list] + (c->kind[close - 1] != ',');
-            return true;
-        }
-        walk_begin(c, &q, a + TY_REC, list);
+        uint list = k == '=' ? t + 1 : t, each, how = spread(c, list, a + TY_REC, k == '=' && has_storage(c, c->eroot[t]), q.s, &each);
+        if (how == UNIT && c->ini_own[list]) return false;
+        if (how) { c->ty_n[a] = max(div_up(how == UNIT ? c->ini_off[list] : list_length(c, list), each), 1u); return true; }
+        walk_begin(c, &q, a + TY_REC, 0, list);
     }
     for (;;) {
         if (is_typeof) state = type_of(c, &w, t);
-        else if (k == '[') state = array_size(c, &w, t);
+        else if (k == '[') state = c->ty_kind[t] == R_ARRAY ? array_size(c, &w, t) : designator(c, &w, t);
         else if (is_struct) state = layout(c, &w, &s, t);
         else if (named) state = named_constant(c, &w, t);
         else if (is_enum) state = enumerate(c, &w, &p, &next);
