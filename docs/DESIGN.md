@@ -519,7 +519,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M12.2 | `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, and the rest of `<wchar.h>` and `<wctype.h>` | Matches Clang, or independent checks where its library lacks them |
 | M12.3 | The missing library functions listed under M11 | As M12.2 |
 
-M0 to M12.1 are done:
+M0 to M12 are done:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
@@ -535,8 +535,13 @@ M0 to M12.1 are done:
   - `#embed` is an `#include` of a file that the host makes up, with the bytes as numbers. The GPU sends everything after `#embed`, with macros
     expanded, and the host understands the parameters, including `clang::offset`. Names are looked up like those of headers, also with `-I`.
   - `_BitInt` wider than 64 bits is not supported, which C23 permits.
-  - Still missing: `%b` and `0b` in `scanf` and `strtol`, `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, `strfrom` functions' checks of their format, and in `<math.h>`
-    the functions on multiples of pi, `fromfp`, `nextup`, `llogb`, `pown`, `rootn` and similar.
+- **M12.** What the two DLLs export is called directly. The rest is C code in our headers.
+  - `_Generic` is a keyword in every mode, because `<tgmath.h>` needs it. Clang's own `<tgmath.h>` does not work with the Windows SDK, so the test gives Clang ours.
+  - `<math.h>` has the `float` and `long double` versions of every function. Many call the `double` one and round its result.
+  - The functions new in C23, such as `sinpi` and `rootn`, may be off in the last digits. `setpayload`, `totalorder` and similar have no versions for other types than `double`.
+  - In C23 `scanf` works like `printf`: only formats with `%b`, `%i`, or lengths such as `w32` are read by our own code.
+  - `vscanf` and its relatives take up to 24 arguments. `at_quick_exit` keeps a list for each source file.
+  - Constant expressions are worked out with the default rounding, whatever `fesetround` says.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.
 
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,

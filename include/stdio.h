@@ -73,6 +73,30 @@ static int __arccc_snprintf(char *restrict to, size_t size, const char *restrict
     va_start(args, format);
     return __arccc_vsnprintf(to, size, format, args);
 }
+// The arguments of scanf are all pointers, so they can be passed on one by one.
+static int __arccc_targets(const char *f, va_list args, void **to) {
+    int n = 0;
+    while (*f) {
+        if (*f++ != '%') continue;
+        if (*f == '%') { f++; continue; }
+        int skip = *f == '*';
+        while (*f == '*' || (*f >= '0' && *f <= '9') || *f == 'h' || *f == 'l' || *f == 'j' || *f == 'z' || *f == 't' || *f == 'L') f++;
+        if (*f == '[') { f += f[1] == '^'; if (*++f == ']') f++; while (*f && *f != ']') f++; }
+        if (!*f++) break;
+        if (!skip) { if (n == 24) return -1; to[n++] = va_arg(args, void *); }
+    }
+    return n;
+}
+#define __ARCCC_24(a) a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]
+static int vfscanf(FILE *restrict file, const char *restrict format, va_list args) {
+    void *a[24] = {0};
+    return __arccc_targets(format, args, a) < 0 ? -1 : fscanf(file, format, __ARCCC_24(a));
+}
+static int vsscanf(const char *restrict from, const char *restrict format, va_list args) {
+    void *a[24] = {0};
+    return __arccc_targets(format, args, a) < 0 ? -1 : sscanf(from, format, __ARCCC_24(a));
+}
+static int vscanf(const char *restrict format, va_list args) { return vfscanf(stdin, format, args); }
 #define snprintf __arccc_snprintf
 #define vsnprintf __arccc_vsnprintf
 #if __STDC_VERSION__ >= 202311L
@@ -216,4 +240,187 @@ static int __arccc_nprintf(char *restrict to, size_t size, const char *restrict 
 #define vfprintf __arccc_vfprintf
 #define vsprintf __arccc_vsprintf
 #define vsnprintf __arccc_vnprintf
+// scanf: the DLL knows neither %b, nor 0b for %i, nor lengths such as w32. Formats with any of these are read here.
+typedef struct { FILE *file; const char *from; int next, count; } __arccc_source; // next: a character that was looked at, or -2
+double strtod(const char *restrict, char **restrict);
+static int __arccc_peek(__arccc_source *s) {
+    if (s->next == -2) s->next = s->file ? getc(s->file) : *s->from ? (unsigned char)*s->from++ : EOF;
+    return s->next;
+}
+static void __arccc_step(__arccc_source *s) { s->next = -2; s->count++; }
+static int __arccc_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
+static int __arccc_digit(int c, int base) { int v = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'z' ? (c | 32) - 'a' + 10 : 99; return v < base ? v : -1; }
+static int __arccc_take(__arccc_source *s, int *room, char *to, int *n, int c) { // c, in either case
+    int got = __arccc_peek(s);
+    if (*room <= 0 || *n > 500 || got == EOF || (c >= 'a' ? got | 32 : got) != c) return 0;
+    to[(*n)++] = got;
+    --*room;
+    __arccc_step(s);
+    return 1;
+}
+static int __arccc_digits(__arccc_source *s, int *room, char *to, int *n, int base) {
+    int from = *n;
+    while (*room > 0 && *n < 500 && __arccc_digit(__arccc_peek(s), base) >= 0) { to[(*n)++] = s->next; --*room; __arccc_step(s); }
+    return *n - from;
+}
+static int __arccc_integer(__arccc_source *s, int room, int base, unsigned long long *v) {
+    int minus = __arccc_peek(s) == '-', some = 0, over = 0;
+    *v = 0;
+    if (minus || s->next == '+') { __arccc_step(s); if (--room <= 0) return 0; }
+    if (__arccc_peek(s) == '0' && (!base || base == 16 || base == 2)) {
+        __arccc_step(s);
+        some = 1;
+        room--;
+        int c = room > 0 ? __arccc_peek(s) | 32 : 0, to = c == 'x' && base != 2 ? 16 : c == 'b' && base != 16 ? 2 : 0;
+        if (to) { __arccc_step(s); room--; base = to; some = 0; }
+        else if (!base) base = 8;
+    }
+    if (!base) base = 10;
+    for (int d; room > 0 && (d = __arccc_digit(__arccc_peek(s), base)) >= 0; room--) { *v = *v * base + d; some = 1; __arccc_step(s); }
+    if (minus) *v = -*v;
+    return some;
+}
+static int __arccc_real(__arccc_source *s, int room, double *v) {
+    char text[512], *end;
+    int n = 0, digits;
+    if (!__arccc_take(s, &room, text, &n, '-')) __arccc_take(s, &room, text, &n, '+');
+    if (__arccc_take(s, &room, text, &n, 'i')) {
+        for (const char *p = "nf"; *p; p++) if (!__arccc_take(s, &room, text, &n, *p)) return 0;
+        if (__arccc_take(s, &room, text, &n, 'i')) for (const char *p = "nity"; *p; p++) if (!__arccc_take(s, &room, text, &n, *p)) return 0;
+        *v = *text == '-' ? -1e300 * 1e300 : 1e300 * 1e300;
+        return 1;
+    }
+    if (__arccc_take(s, &room, text, &n, 'n')) {
+        for (const char *p = "an"; *p; p++) if (!__arccc_take(s, &room, text, &n, *p)) return 0;
+        *v = (1e300 * 1e300) * 0;
+        return 1;
+    }
+    int zero = __arccc_take(s, &room, text, &n, '0'), hex = zero && __arccc_take(s, &room, text, &n, 'x');
+    digits = (zero && !hex) + __arccc_digits(s, &room, text, &n, hex ? 16 : 10);
+    if (__arccc_take(s, &room, text, &n, '.')) digits += __arccc_digits(s, &room, text, &n, hex ? 16 : 10);
+    if (!digits) return 0;
+    if (__arccc_take(s, &room, text, &n, hex ? 'p' : 'e')) {
+        if (!__arccc_take(s, &room, text, &n, '-')) __arccc_take(s, &room, text, &n, '+');
+        if (!__arccc_digits(s, &room, text, &n, 10)) return 0;
+    }
+    text[n] = 0;
+    if (!hex) { *v = strtod(text, &end); return 1; }
+    // The older DLL does not read hexadecimal ones.
+    double x = 0, unit = 1;
+    int point = 0, power = 0, minus = 0;
+    const char *p = text + (*text == '-' || *text == '+') + 2;
+    for (; *p && (*p | 32) != 'p'; p++) {
+        if (*p == '.') { point = 1; continue; }
+        if (point) { unit /= 16; x += __arccc_digit(*p, 16) * unit; } else x = x * 16 + __arccc_digit(*p, 16);
+    }
+    if (*p) { p++; minus = *p == '-'; if (*p == '-' || *p == '+') p++; while (*p) if (power < 9999) power = power * 10 + *p++ - '0'; else p++; }
+    for (; power; power--) x = minus ? x / 2 : x * 2;
+    *v = *text == '-' ? -x : x;
+    return 1;
+}
+static void __arccc_keep(void *to, unsigned long long v, int bits) {
+    if (bits == 8) *(unsigned char *)to = v;
+    else if (bits == 16) *(unsigned short *)to = v;
+    else if (bits == 32) *(unsigned *)to = v;
+    else *(unsigned long long *)to = v;
+}
+static int __arccc_scan(__arccc_source *s, const char *p, va_list args) {
+    int got = 0;
+    for (; *p; ) {
+        if (__arccc_space((unsigned char)*p)) { p++; while (__arccc_space(__arccc_peek(s))) __arccc_step(s); continue; }
+        if (*p != '%') {
+            if (__arccc_peek(s) != (unsigned char)*p++) return s->next == EOF && !got ? EOF : got;
+            __arccc_step(s);
+            continue;
+        }
+        int skip = *++p == '*', width = 0, bits = 32, longs = 0, good = 1;
+        p += skip;
+        while (*p >= '0' && *p <= '9') width = width * 10 + *p++ - '0';
+        for (; *p == 'h' || *p == 'l' || *p == 'j' || *p == 'z' || *p == 't' || *p == 'L'; p++) {
+            if (*p == 'h') bits /= 2;
+            if (*p == 'l' || *p == 'L') longs++;
+            if (*p == 'j' || *p == 'z' || *p == 't' || longs == 2) bits = 64;
+        }
+        if (*p == 'w') {
+            int fast = *++p == 'f';
+            p += fast;
+            for (bits = 0; *p >= '0' && *p <= '9'; p++) bits = bits * 10 + *p - '0';
+            if (fast && bits == 16) bits = 32;
+        }
+        char c = *p;
+        if (!c) break;
+        p++;
+        if (c != 'c' && c != '[' && c != 'n') while (__arccc_space(__arccc_peek(s))) __arccc_step(s);
+        if (c == 'n') { if (!skip) __arccc_keep(va_arg(args, void *), s->count, bits); continue; }
+        if (c == '%') { if (__arccc_peek(s) != '%') return s->next == EOF && !got ? EOF : got; __arccc_step(s); continue; }
+        if (__arccc_peek(s) == EOF) return got ? got : EOF;
+        void *to = skip ? 0 : va_arg(args, void *);
+        int room = width ? width : c == 'c' ? 1 : 2147483647;
+        if (c == 'c' || c == 's' || c == '[') {
+            char set[256];
+            int n = 0;
+            for (int i = 0; i < 256; i++) set[i] = c == 'c' || (c == 's' && !__arccc_space(i));
+            if (c == '[') {
+                int not = *p == '^';
+                p += not;
+                for (const char *first = p; *p && (*p != ']' || p == first); p++) {
+                    int a = (unsigned char)*p, b = a;
+                    if (p[1] == '-' && p[2] && p[2] != ']') { b = (unsigned char)p[2]; p += 2; }
+                    for (; a <= b; a++) set[a] = 1;
+                }
+                p += *p == ']';
+                if (not) for (int i = 0; i < 256; i++) set[i] = !set[i];
+            }
+            for (; n < room && __arccc_peek(s) != EOF && set[s->next]; n++) {
+                if (to) { if (longs) ((wchar_t *)to)[n] = s->next; else ((char *)to)[n] = s->next; }
+                __arccc_step(s);
+            }
+            good = c == 'c' ? n == room : n > 0;
+            if (good && to && c != 'c') { if (longs) ((wchar_t *)to)[n] = 0; else ((char *)to)[n] = 0; }
+        } else if (c == 'a' || c == 'A' || c == 'e' || c == 'E' || c == 'f' || c == 'F' || c == 'g' || c == 'G') {
+            double v;
+            good = __arccc_real(s, room, &v);
+            if (good && to) { if (longs) *(double *)to = v; else *(float *)to = (float)v; }
+        } else {
+            unsigned long long v;
+            int base = c == 'd' || c == 'u' ? 10 : c == 'x' || c == 'X' || c == 'p' ? 16 : c == 'o' ? 8 : c == 'b' ? 2 : c == 'i' ? 0 : -1;
+            if (base < 0) return got;
+            good = __arccc_integer(s, room, base, &v);
+            if (good && to) __arccc_keep(to, v, c == 'p' ? 64 : bits);
+        }
+        if (!good) break;
+        got += !skip;
+    }
+    return got;
+}
+static int __arccc_simple(const char *p) { // can the DLL read this?
+    while (*p) {
+        if (*p++ != '%') continue;
+        p = __arccc_skip(p, "*0123456789hljztL");
+        if (*p == 'b' || *p == 'i' || *p == 'w') return 0;
+        if (*p) p++;
+    }
+    return 1;
+}
+static int __arccc_vfscanf(FILE *restrict file, const char *restrict format, va_list args) {
+    if (__arccc_simple(format)) return vfscanf(file, format, args);
+    __arccc_source s = {file, 0, -2};
+    int got = __arccc_scan(&s, format, args);
+    if (s.next >= 0) ungetc(s.next, file);
+    return got;
+}
+static int __arccc_vsscanf(const char *restrict from, const char *restrict format, va_list args) {
+    __arccc_source s = {0, from, -2};
+    return __arccc_simple(format) ? vsscanf(from, format, args) : __arccc_scan(&s, format, args);
+}
+static int __arccc_vscanf(const char *restrict format, va_list args) { return __arccc_vfscanf(stdin, format, args); }
+static int __arccc_fscanf(FILE *restrict file, const char *restrict format, ...) { return __arccc_vfscanf(file, format, __arccc_va); }
+static int __arccc_sscanf(const char *restrict from, const char *restrict format, ...) { return __arccc_vsscanf(from, format, __arccc_va); }
+static int __arccc_scanf(const char *restrict format, ...) { return __arccc_vfscanf(stdin, format, __arccc_va); }
+#define scanf __arccc_scanf
+#define fscanf __arccc_fscanf
+#define sscanf __arccc_sscanf
+#define vscanf __arccc_vscanf
+#define vfscanf __arccc_vfscanf
+#define vsscanf __arccc_vsscanf
 #endif

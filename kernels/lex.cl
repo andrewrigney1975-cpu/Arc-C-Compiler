@@ -215,7 +215,7 @@ constant char keyword_list[44][15] = {
     "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
     "while", "_Bool", "_Complex", "_Imaginary",
-    "_Static_assert", "_Alignas", "_Alignof", "_Noreturn", "_Generic", // from C11 on
+    "_Static_assert", "_Alignas", "_Alignof", "_Noreturn", "_Generic", // from C11 on, but _Generic always, for <tgmath.h>
     "true", "false", // from C23 on
 };
 // Other spellings, all from C23 on.
@@ -260,9 +260,9 @@ GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, globa
     if (s >= COUNT(st, S_NAME)) return;
     uint t = name_tok[s], found = T_ID;
     if (t == NONE) return;
-    uint std = link[L_STD], known = std == STD_C23 ? 44 : std ? 42 : 37;
+    uint std = link[L_STD], known = std == STD_C23 ? 44 : 42;
     if (len[t] <= 14) {
-        for (uint k = 0; k < known; k++) if (text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
+        for (uint k = 0; k < known; k++) if ((std || k < 37 || k == 41) && text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
         for (uint k = 0; k < 10 && std == STD_C23; k++) if (text_is(src, pos[t], len[t], keyword_names[k].name)) found = keyword_names[k].kind;
     }
     name_kind[s] = found;

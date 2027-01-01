@@ -16,7 +16,15 @@ msvcrt.dll _assert _vscprintf __getmainargs __iob_func _access _aligned_free _al
   strncpy strpbrk strrchr strspn strstr strtod strtok strtol strtoul strxfrm system tan tanf tanh tanhf time
   tmpfile tmpnam tolower toupper towlower towupper ungetc vfprintf vprintf vsnprintf vsprintf wcscat wcscmp
   wcscpy wcslen wcsncpy wcstombs wctomb wprintf
+  fgetwc fgetws fwprintf fwscanf getwc getwchar mbrlen mbrtowc mbsrtowcs putwc putwchar swscanf ungetwc vfwprintf
+  vwprintf wcrtomb wcschr wcscoll wcscspn wcsftime wcsncat wcsncmp wcspbrk wcsrchr wcsrtombs wcsspn wcsstr wcstod wcstol
+  wcstoul wcsxfrm wctob wscanf btowc _wcstoi64 _wcstoui64 _vsnwprintf iswalnum iswcntrl iswgraph iswlower iswprint
+  iswpunct iswupper iswxdigit iswctype
 ucrtbase.dll _Exit _byteswap_ulong _ftelli64 acosh asinh atanh atoll cbrt cbrtf copysign copysignf erf erfc
   exp2 exp2f expm1 fdim fma fmaf fmax fmaxf fmin fminf hypot ilogb imaxabs isblank lgamma llabs lldiv llrint
   llround log1p log2 log2f logb lrint lround nan nearbyint nextafter remainder remquo rint rintf round roundf
   scalbn strtof strtoimax strtold strtoll strtoull tgamma trunc truncf
+  wcstof iswblank wctype towctrans wctrans c16rtomb c32rtomb mbrtoc16 mbrtoc32 feclearexcept fegetenv fegetexceptflag
+  fegetround feholdexcept fesetenv fesetexceptflag fesetround fetestexcept acoshf asinhf atanhf erff erfcf expm1f
+  lgammaf log1pf logbf nearbyintf tgammaf fdimf remainderf nextafterf nanf nexttowardf nexttoward remquof scalblnf
+  scalbln scalbnf ilogbf lrintf lroundf llrintf llroundf

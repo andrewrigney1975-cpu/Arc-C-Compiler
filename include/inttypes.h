@@ -2,9 +2,26 @@
 #include <stdint.h>
 typedef struct { intmax_t quot, rem; } imaxdiv_t;
 intmax_t imaxabs(intmax_t);
-intmax_t strtoimax(const char *, char **, int);
-unsigned long long strtoull(const char *, char **, int);
-#define strtoumax strtoull
+#include <stddef.h>
+// From the DLL that errno belongs to.
+long long _strtoi64(const char *, char **, int);
+unsigned long long _strtoui64(const char *, char **, int);
+long long _wcstoi64(const wchar_t *, wchar_t **, int);
+unsigned long long _wcstoui64(const wchar_t *, wchar_t **, int);
+static imaxdiv_t imaxdiv(intmax_t a, intmax_t b) { imaxdiv_t r; r.quot = a / b; r.rem = a % b; return r; }
+#if __STDC_VERSION__ >= 202311L
+#include <stdlib.h> // these know binary numbers
+#include <wchar.h>
+static intmax_t strtoimax(const char *restrict s, char **restrict end, int base) { return strtoll(s, end, base); }
+static uintmax_t strtoumax(const char *restrict s, char **restrict end, int base) { return strtoull(s, end, base); }
+static intmax_t wcstoimax(const wchar_t *restrict s, wchar_t **restrict end, int base) { return wcstoll(s, end, base); }
+static uintmax_t wcstoumax(const wchar_t *restrict s, wchar_t **restrict end, int base) { return wcstoull(s, end, base); }
+#else
+static intmax_t strtoimax(const char *restrict s, char **restrict end, int base) { return _strtoi64(s, end, base); }
+static uintmax_t strtoumax(const char *restrict s, char **restrict end, int base) { return _strtoui64(s, end, base); }
+static intmax_t wcstoimax(const wchar_t *restrict s, wchar_t **restrict end, int base) { return _wcstoi64(s, end, base); }
+static uintmax_t wcstoumax(const wchar_t *restrict s, wchar_t **restrict end, int base) { return _wcstoui64(s, end, base); }
+#endif
 #define PRId8 "hhd"
 #define SCNd8 "hhd"
 #define PRIdLEAST8 "hhd"
