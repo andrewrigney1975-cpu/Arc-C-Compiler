@@ -33,13 +33,25 @@ class Gen:
             if c < 3:
                 w = s.r.randint(1, {"c": 8, "s": 16, "i": 32, "l": 64}[t.replace("unsigned ", "").replace("unsigned", "int")[0]])
                 text += f"{t} m{m} : {w}; "; paths.append(f".m{m}")
-                if s.r.random() < .1: text += f"{t} : {s.r.choice([0, 1])}; "
+                if s.r.random() < .2: text += f"{s.r.choice([t, s.r.choice(TYPES)])} : {s.r.choice([0, 1])}; "
             elif c == 3: text += f"{t} m{m}[3]; "; paths += [f".m{m}[{i}]" for i in range(3)]
             elif c == 4 and s.structs:
                 j = s.r.randrange(len(s.structs)); text += f"struct s{j} m{m}; "; paths += [f".m{m}{p}" for p in s.structs[j]]
             else: text += f"{t} m{m}; "; paths.append(f".m{m}")
         s.structs.append(paths)
-        return text + "};\n"
+        text += "};\n"
+        # Layout alone is compared for a union, as its members share their bytes.
+        members = "".join(f"{t} u{m}{s.r.choice(['', f' : {s.r.randint(1, 8)}', f' : {s.r.randint(1, 8)}; {s.r.choice(TYPES)} : 0'])}; " for m, t in enumerate(s.r.choices(TYPES, k=s.r.randint(1, 4))))
+        text += f"union u{k} {{ {members}}};\nstruct w{k} {{ char c; union u{k} u; char d; struct s{k} s; }};\n"
+        return s.pack(text)
+    def pack(s, text):
+        """Packs the structs in `text`, in one of several ways. The setting may last beyond them."""
+        r = s.r; n = r.choice([1, 1, 2, 4, 8, 16]); k = r.randrange(8)
+        if k < 3: return text
+        if k < 5: return f"#pragma pack(push, {n})\n{text}#pragma pack(pop)\n"
+        if k == 5: return f"#pragma pack({n})\n{text}{r.choice(['#pragma pack()', '#pragma pack(0)', ''])}\n"
+        if k == 6: return f"#pragma pack(push, here, {n})\n#pragma pack(push)\n#pragma pack({r.choice([1, 2, 4])})\n{text}#pragma pack(pop, here{r.choice(['', ', 2'])})\n"
+        return f"#define PACK{s.n} {n}\n#pragma pack(push, PACK{s.n})\n{text}#pragma pack(pop, {r.choice([1, 2, 4, 8])})\n"
     def values(s, k): return "{" + ", ".join(s.const() for _ in range(s.r.randint(1, len(s.structs[k])))) + "}"
     def init(s):
         k = s.r.randrange(4)
@@ -185,7 +197,7 @@ class Gen:
         for g in s.reals: text += f'printf("{g} %016llx\\n", bits({g}));\n'
         for g in s.scalars: text += f'printf("{g} %lld\\n", (long long){g});\n'
         for o, k in objects:
-            text += f'printf("{o} size %d\\n", (int)sizeof {o});\n'
+            text += f'printf("{o} size %d %d %d\\n", (int)sizeof {o}, (int)sizeof(union u{k}), (int)sizeof(struct w{k}));\n'
             for p in s.structs[k]: text += f'printf("{o}{p} %lld\\n", (long long){o}{p});\n'
         for a in s.arrays: text += f'for (int i = 0; i < 8; i++) printf("{a}[%d] %lld\\n", i, (long long){a}[i]);\n'
         return text + "return (int)(h ^ (h >> 32)); }\n"

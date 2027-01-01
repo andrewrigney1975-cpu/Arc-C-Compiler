@@ -6,6 +6,7 @@
 // Token flags (lflag, tflag)
 #define LF_LINE 1  // first on its line
 #define LF_SPACE 2 // white space or a line end before it
+// Above them, tflag of a `{` has the packing; see LF_PACK in program.h.
 
 // Inside the expander a token is its LEX row plus flags.
 #define REF 0x0fffffff
@@ -21,7 +22,7 @@ enum { PD_OTHER, PD_EOF, PD_NULL, PD_DEFINE, PD_UNDEF, PD_INCLUDE, PD_IF, PD_IFD
 #define MF_VARIADIC 2
 #define MF_PASTE 4
 // Macros of the built-in file 0 whose value is computed: flags >> 4
-enum { MAGIC_NONE, MAGIC_LINE, MAGIC_FILE, MAGIC_DEFINED };
+enum { MAGIC_NONE, MAGIC_LINE, MAGIC_FILE, MAGIC_DEFINED, MAGIC_PRAGMA };
 
 // Keys in the macro table that are not names
 #define KEY_ONCE 0x80000000 // | file
@@ -437,6 +438,12 @@ static void expand_step(constant Ctx *c, Ex *e) {
                 c->pool[v + IV_ELIDED] = 1;
             }
             c->pool[v + IV_PLACE] = e->place;
+            if (c->dir_flags[d] >> 4 == MAGIC_PRAGMA) { // it cannot change the packing, so it must not seem to
+                uint x = c->pool[v + IV_PARAMS], s = x ? c->pool[x] & REF : 0, at = c->lpos[s] + 1;
+                if (!x || c->lkind[s] != T_STR) { e->err = E_PRAGMA; return; }
+                while (c->src[at] == ' ' || c->src[at] == '\t') at++;
+                if (text_is(c->src, at, 4, "pack") && !word(c->src[at + 4])) { e->err = E_PRAGMA; return; }
+            }
             e->mode = EX_PREPARE;
             return;
         }
@@ -448,7 +455,7 @@ static void expand_step(constant Ctx *c, Ex *e) {
             return;
         }
         if (magic == MAGIC_DEFINED) { if (!e->text) e->defined = 1; dir = NONE; }
-        else if (magic) { append(c, e, &e->out, make_literal(c, e, 0, magic) | (t & F_SPACE)); return; }
+        else if (magic && magic != MAGIC_PRAGMA) { append(c, e, &e->out, make_literal(c, e, 0, magic) | (t & F_SPACE)); return; }
         if (dir == NONE || busy || ((flags & MF_FUNC) && !before_paren(c, e))) { append(c, e, &e->out, t); return; }
         if (!(flags & MF_FUNC)) {
             uint from = c->dir_body[dir], end = c->dir_end[dir];

@@ -295,6 +295,9 @@ out to lie inside another use are then dropped with a scan. Results are linked l
 Draft 1 planned rounds of hide sets over the whole stream. The approach above gives exactly Clang's results in cases
 the C standard leaves open, and needs no rounds for ordinary nesting.
 
+**Packing.** The walk carries out `#pragma pack`, since it sees directives in order. Each range of text records the
+packing in force, and P4 copies it to every `{`. A struct uses the one at its own `{`, as in Clang.
+
 **Details that follow Clang [tested]:**
 
 - `__LINE__` inside an argument gives its own line; in a macro body it gives the line of the closing parenthesis.
@@ -305,7 +308,8 @@ the C standard leaves open, and needs no rounds for ordinary nesting.
 
 **Limits:**
 
-- `#pragma pack` is reported as an error when compiling, since struct layout ignores it. Other pragmas are ignored.
+- Pragmas other than `once` and `pack` are ignored. `_Pragma` with `pack` is an error, because the walk never sees it.
+- A `#pragma pack` that Clang would ignore with a warning is an error. `push` nests 156 deep.
 - `__COUNTER__` and the `__has_...` family are not defined. Neither is in C99.
 - One macro argument may have 200,000 tokens. A macro has at most 127 parameters.
 - Uses nested in arguments are first expanded separately and then again as part of the outer one. That is wasted work
@@ -369,7 +373,7 @@ is recorded 24 times. Rounds with nothing left to do cost about a microsecond.
 **Bit-fields in arithmetic.** The width decides, not the declared type, as in Clang **[tested]**: under 32 bits gives `int`, 32
 bits gives `int` or `unsigned`, and wider fields keep their type. Results of `=`, `+=` and prefix `++` follow the same rule.
 
-**Structs.** Layout follows MSVC, including bit-fields, because Windows C code expects it. Members are found by scanning the
+**Structs.** Layout follows Clang's rules for Windows, including bit-fields and `#pragma pack`, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
 **Initialisers.** One work-item walks each initialiser, including omitted braces and designators, and gives every value an
@@ -450,6 +454,22 @@ correctly, but declare things with language extensions that the parser does not 
 | M6 | Floating point, `switch`, `goto`, function pointers, variadic functions | Random-program testing runs clean overnight |
 | M7 | Preprocessor | Matches `clang -E` token by token on our corpus |
 | M8 | Large-scale tuning | 64 MiB compiles in one submission; results published |
+| M8.1 | `#pragma pack` | Random packed structs match Clang |
+| M9 | `-std=c23`, C11 features, and the simple C23 ones | Each feature matches Clang; C99 results unchanged |
+| M10 | `typeof`, `auto`, `constexpr`, `nullptr`, enums with a chosen type | Random programs using them match Clang |
+| M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
+
+M1 to M8.1 are done. M9 to M11 are planned:
+
+- **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
+  - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
+  - From C23: binary constants, digit separators, `#elifdef`, `#elifndef`, `#warning`, `__VA_OPT__`, `__has_include`,
+    `[[attributes]]`, `= {}`, unnamed parameters, labels before declarations and `}`, and the new keywords.
+- **M10.** The type of a variable can now depend on an expression. The rounds that settle array sizes (section 8) would settle these too, so
+  long chains of dependent declarations will have a limit. Structs declared twice with the same members become one type.
+- **M11.** C23 requires `_BitInt` only up to the width of `long long`, which fits the registers in use. `<stdbit.h>`, `<stdckdint.h>`, and
+  `printf` formats the Windows libraries lack, such as `%b`, need code of our own.
+- **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.
 
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,
 including writing a PE file from the GPU.
@@ -463,7 +483,7 @@ including writing a PE file from the GPU.
 | Hundreds of small passes dominate small inputs | Merge passes; share sizing kernels; batch files |
 | Windows resets the GPU during a long submission | A 5.7 s submission of 47 ms passes survived **[tested]**. Keep each pass short |
 | Sorting slows down at large sizes | 64 M items sort at about a fifth of the 1 M rate. It has not mattered so far: 64 MiB of source compiles in 0.26 s of GPU time |
-| Driver bugs in large kernels | Keep kernels small; compare with the CPU models |
+| Driver bugs in large kernels | Keep kernels small; compare with the CPU models. In `walk`, `v & (v - 1)` on a `ulong` was nonzero even for 0; 32 bits work |
 
 ## 13. Evidence
 
@@ -487,6 +507,7 @@ including writing a PE file from the GPU.
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
 | Several compilers can share a process | Test suite repeated on several threads | 9 of 60 runs lost the device; 0 of 120 after allocation, freeing, and submission took turns |
+| `#pragma pack` matches Clang | 1,000 random programs with packed structs, mixed zero-width bit-fields, and sizes of unions; then another 2,267 as one file of 66,986,817 bytes | Same output; the large file took 261 ms of GPU time in one submission |
 | Primitives are correct | Against CPU references, 0 to 64 M items | Scan, compact, and stable sort all match |
 | `printf` can be imported | Looked up DLL exports | Present in `msvcrt.dll`, absent from `ucrtbase.dll` |
 

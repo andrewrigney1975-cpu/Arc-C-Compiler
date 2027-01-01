@@ -33,10 +33,11 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 ## Status
 
-All eight planned milestones are done. What works:
+The eight milestones of C99 are done. C23 is planned next, as [milestones 9 to 11](docs/DESIGN.md#12-milestones). What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
+- `#pragma pack`, with `push`, `pop`, and labels
 - All control flow, including `switch` and `goto`
 - Variadic functions, initialisers, and compound literals
 - Programs made of several files, compiled and linked in one step
@@ -47,7 +48,6 @@ What does not:
 - Optimisation of the generated code, and debug information
 - Object files and libraries. All sources are compiled together
 - C11 and later, and Microsoft or GNU extensions. Microsoft's own headers preprocess correctly but do not compile
-- `#pragma pack`, which is reported as an error
 - `<complex.h>`, `<fenv.h>`, and `<tgmath.h>`
 - Reporting more than the first error in each source file
 

@@ -103,6 +103,9 @@ static void fail(constant Ctx *c, uint t, uint code) {
     atomic_inc(ATOMIC(c->link[L_ERRORS]));
 }
 
+// Where tflag holds the packing of a `{`: 0 for none, else n for #pragma pack(1 << (n - 1)).
+#define LF_PACK 4
+
 inline bool text_is(global const uchar *src, uint pos, uint len, constant const char *s) {
     for (uint i = 0; i < len; i++)
         if (s[i] == 0 || src[pos + i] != (uchar)s[i]) return false;

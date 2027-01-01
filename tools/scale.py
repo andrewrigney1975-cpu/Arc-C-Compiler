@@ -12,7 +12,7 @@ FIRST_SEED = 900000
 LONG_PASS = 400 # ms; Windows resets the GPU after about 2 s
 LIMIT = 64 << 20 # what arccc accepts, including the headers it adds itself
 KEEP = set("""printf main int char short long unsigned signed float double void const static struct union enum typedef if else for while do
-    switch case default break continue return goto sizeof""".split())
+    switch case default break continue return goto sizeof define pragma pack push pop""".split())
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\.?\d(?:[eEpP][+-]|[\w.])*|[A-Za-z_]\w*|//[^\n]*|/\*.*?\*/', re.S)
 
 def renamed(i):

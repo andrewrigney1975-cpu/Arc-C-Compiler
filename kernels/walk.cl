@@ -6,6 +6,8 @@
 #define WALK_STEPS 8192
 #define LINE_STEPS 65536
 #define INCLUDE_DEPTH 100 // two words per level
+#define PACK_DEPTH 156    // and two for each #pragma pack(push), after those
+#define UNIT_STACK 512    // words per unit; must match src/compile.rs
 
 static void report(constant Ctx *c, uint u, uint t, uint code, uint pos, uint len) {
     if (code == E_POOL || c->tu_err[u] != ULONG_MAX) return;
@@ -299,6 +301,54 @@ static uint evaluate(constant Ctx *c, uint unit, const Short *s, uint x, bool *r
     return 0;
 }
 
+// Carries out #pragma pack, given what follows `pack`. Returns 0 or an error.
+// What Clang would ignore with a warning is an error here.
+static uint set_pack(constant Ctx *c, uint u, global uint *stack, const Short *s, uint x, uint *etok) {
+    enum { SET, PUSH, POP, SHOW };
+    uint action = SET, label = NONE, value = NONE, items = 0, t = token_at(c, s, x);
+    bool comma = false;
+    if (c->lkind[t] != '(') return E_PACK;
+    for (x = after(c, s, x); x; x = after(c, s, x)) { // the checks below allow three items at most
+        *etok = t = token_at(c, s, x);
+        uint k = c->lkind[t], at = c->lpos[t], n = c->llen[t];
+        if (k == ')' && !comma) break;
+        if (items && !comma) {
+            if (k != ',') return E_PACK;
+            comma = true;
+            continue;
+        }
+        bool name = c->lval[t] != NONE || k == T_ID;
+        if (k == T_NUM && value == NONE && action != SHOW) {
+            Value v;
+            if (!number_value(c, t, &v) || v.v > 16) return E_PACK;
+            uint size = v.v; // Intel's compiler gets `size & (size - 1)` wrong here in 64 bits
+            if (size & (size - 1)) return E_PACK;
+            value = size ? 32 - clz(size) : 0; // pack(0) means the default, as in Clang
+        } else if (name && !items) {
+            action = text_is(c->src, at, n, "push") ? PUSH : text_is(c->src, at, n, "pop") ? POP : text_is(c->src, at, n, "show") ? SHOW : SET;
+            if (action == SET) return E_PACK;
+        } else if (name && (action == PUSH || action == POP) && label == NONE && value == NONE) label = c->lval[t];
+        else return E_PACK;
+        items++;
+        comma = false;
+    }
+    if (!x) return E_PACK;
+    uint depth = c->w_packs[u];
+    if (action == PUSH) {
+        if (depth == PACK_DEPTH) return E_PACK_DEPTH;
+        stack[2 * depth] = label;
+        stack[2 * depth + 1] = c->w_pack[u];
+        c->w_packs[u] = depth + 1;
+    } else if (action == POP) { // a label that was never pushed, or an empty stack, changes nothing
+        uint to = depth;
+        while (to && label != NONE && stack[2 * (to - 1)] != label) to--;
+        if (to) { c->w_pack[u] = stack[2 * to - 1]; c->w_packs[u] = to - 1; }
+    }
+    if (value == NONE && !items) value = 0; // pack() goes back to the default
+    if (value != NONE) c->w_pack[u] = value;
+    return 0;
+}
+
 // ---- The walk --------------------------------------------------------------------
 
 // Records that `key` means directive `dir`, or nothing if NONE, from here on.
@@ -327,6 +377,7 @@ static void add_range(constant Ctx *c, uint u, uint from, uint to) {
     c->rg_seq[r] = c->tu_rgs[u]++;
     c->rg_tok[r] = from;
     c->rg_len[r] = to - from;
+    c->rg_pack[r] = c->w_pack[u];
     c->w_time[u] += to - from;
 }
 
@@ -338,7 +389,7 @@ PASS(walk, S_TU) {
     enum { FRESH, ACTIVE, ARRIVING, FINISHED }; // ARRIVING: at a branch whose earlier branches were not taken
     uint state = c->w_state[i];
     if (state == FINISHED) return;
-    global uint *stack = &c->wstk[i * 256];
+    global uint *stack = &c->wstk[i * UNIT_STACK];
     uint sp = c->w_sp[i], open = c->w_open[i], d = c->w_dir[i];
     if (state == FRESH) { // built-in macros, then the command line, then the unit's own file
         c->w_time[i] = sp = open = d = 0;
@@ -376,7 +427,6 @@ PASS(walk, S_TU) {
             case PD_DEFINE: add_event(c, i, c->lval[c->dir_name[d]], d); break;
             case PD_UNDEF: add_event(c, i, c->lval[c->dir_name[d]], NONE); break;
             case PD_ONCE: add_event(c, i, KEY_ONCE | file_of(c->file_off, COUNT(c->st, S_FILE), c->lpos[tok]), d); break;
-            case PD_PACK: if (c->tu_pack[i] == NONE) c->tu_pack[i] = tok + 2; break;
             case PD_IF: case PD_IFDEF: case PD_IFNDEF: case PD_ELIF: case PD_ELSE: case PD_ENDIF: {
                 bool opens = kind == PD_IF || kind == PD_IFDEF || kind == PD_IFNDEF;
                 if (opens) open++;
@@ -404,7 +454,7 @@ PASS(walk, S_TU) {
                 if (!yes) { next = c->dir_next[d]; from = c->dir_tok[next]; state = ARRIVING; }
                 break;
             }
-            case PD_INCLUDE: eval = 1; break;
+            case PD_INCLUDE: case PD_PACK: eval = 1; break;
             case PD_LINE: {
                 Value v;
                 uint t = c->dir_body[d];
@@ -445,6 +495,7 @@ PASS(walk, S_TU) {
                 lines += e.work;
                 if (e.err) { err = e.err; etok = e.etok ? e.etok : etok; }
                 else if (!e.done) err = E_MACRO_SIZE;
+                else if (kind == PD_PACK) err = e.out.head ? set_pack(c, i, stack + 2 * INCLUDE_DEPTH, &quick, e.out.head, &etok) : E_PACK;
                 else if (kind != PD_INCLUDE) err = evaluate(c, i, &quick, e.out.head, &yes, &etok);
                 else {
                     uint t = e.out.head ? c->pool[e.out.head] & REF : 0;
@@ -471,6 +522,7 @@ PASS(walk, S_TU) {
                 state = FINISHED;
                 break;
             }
+            if (kind == PD_PACK) yes = true;
             if (kind != PD_INCLUDE) {
                 if (!yes) { next = c->dir_next[d]; from = c->dir_tok[next]; state = ARRIVING; }
             } else {

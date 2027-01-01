@@ -52,7 +52,9 @@
     X(E_MACRO_MANY, "too many arguments for macro '%'") \
     X(E_PASTE, "'##' in macro '%' does not form a valid token") \
     X(E_MACRO_SIZE, "macro '%' expands to too much text") \
-    X(E_PACK, "#pragma '%' is not supported yet")
+    X(E_PACK, "invalid #pragma pack at '%'") \
+    X(E_PACK_DEPTH, "#pragma pack(push) is nested too deeply at '%'") \
+    X(E_PRAGMA, "#pragma pack inside '%' is not supported yet")
 #define X(code, text) code,
 enum { E_NONE, ERRORS(X) };
 #undef X

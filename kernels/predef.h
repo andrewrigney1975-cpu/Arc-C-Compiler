@@ -1,5 +1,5 @@
 // Macros that exist before the first line of every file. The preprocessor
-// computes __LINE__, __FILE__ and `defined` itself; the values here only name them.
+// computes __LINE__, __FILE__ and `defined` itself, and checks what _Pragma is given; the values here only name them.
 #define __LINE__ 0
 #define __FILE__ ""
 #define defined 0

@@ -913,8 +913,10 @@ PASS(write_data, S_EXPR) {
         uint low = c->ini_off[t] & 3;
         global uint *word = (global uint *)(p - low);
         ulong first = v << 8 * low;
+        uint last = low ? (uint)(v >> (64 - 8 * low)) : 0; // in packed structs a unit may start anywhere
         atomic_or(ATOMIC(word[0]), (uint)first);
-        if (basic_size(ty) == 8) atomic_or(ATOMIC(word[1]), (uint)(first >> 32));
+        if (first >> 32) atomic_or(ATOMIC(word[1]), (uint)(first >> 32));
+        if (last) atomic_or(ATOMIC(word[2]), last);
         return;
     }
     write_value(p, v, IS_PTR(ty) ? 8 : basic_size(ty));

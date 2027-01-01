@@ -7,7 +7,7 @@ FILE   uint   raw_off name_off name_len file_off file_dir inc_first inc_count
 # One row per translation unit: its main file, first error, tokens, and the state of its walk
 TU     uint   tu_file tu_tok tu_asm tu_rg tu_rgs err_pos err_txt err_len
 TU     ulong  tu_err
-TU     uint   w_dir w_sp w_open w_time w_state tu_pack
+TU     uint   w_dir w_sp w_open w_time w_state w_pack w_packs
 RAW    uchar  raw
 SRC    uchar  src mark
 RCHUNK uint   raw_first raw_nl
@@ -31,7 +31,7 @@ EVT    uint   ev_dir ev_at ev_prev
 MAC    ulong  mac_key
 MAC    uint   mac_last
 # Ranges of tokens that survive the directives, then the tokens themselves
-RNG    uint   rg_tu rg_seq rg_tok rg_len so_tok so_len so_at
+RNG    uint   rg_tu rg_seq rg_tok rg_len rg_pack so_tok so_len so_at so_pack
 ASM    uint   as_tok a0 a1 a2 a3
 SEG    uint   seg_asm seg_head seg_count seg_stop seg_err seg_etok
 POOL   uint   pool

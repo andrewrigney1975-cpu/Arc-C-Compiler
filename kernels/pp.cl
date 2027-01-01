@@ -51,7 +51,10 @@ PASS(dir_parse, S_DIR) {
     } else if ((kind == PD_IF || kind == PD_ELIF) && body == end) { err = E_CONDITION; etok = n; }
     if (kind == PD_PRAGMA && body < end) {
         if (lex_is(c, body, "once")) kind = PD_ONCE;
-        if (lex_is(c, body, "pack")) kind = PD_PACK;
+        if (lex_is(c, body, "pack")) {
+            kind = PD_PACK;
+            if (++body == end) { err = E_PACK; etok = end - 1; }
+        }
     }
     if (kind == PD_DEFINE && !err) {
         uint p = body, first = body + 1;
@@ -90,7 +93,7 @@ PASS(dir_parse, S_DIR) {
         }
         if (flags & MF_FUNC && !err && body < end && c->lkind[end - 1] == '#') { err = E_MACRO; etok = end - 1; }
         if (c->lpos[d] < c->file_off[1]) { // the built-in file
-            uint magic = lex_is(c, name, "__LINE__") ? MAGIC_LINE : lex_is(c, name, "__FILE__") ? MAGIC_FILE : lex_is(c, name, "defined") ? MAGIC_DEFINED : 0;
+            uint magic = lex_is(c, name, "__LINE__") ? MAGIC_LINE : lex_is(c, name, "__FILE__") ? MAGIC_FILE : lex_is(c, name, "defined") ? MAGIC_DEFINED : lex_is(c, name, "_Pragma") ? MAGIC_PRAGMA : 0;
             flags |= magic << 4;
         }
     }
@@ -130,6 +133,7 @@ PASS(rng_place, S_RNG) {
     uint to = c->tu_rg[c->rg_tu[i]] + c->rg_seq[i];
     c->so_tok[to] = c->rg_tok[i];
     c->so_len[to] = c->rg_len[i];
+    c->so_pack[to] = c->rg_pack[i];
 }
 
 PASS(unit_text, S_TU) {
@@ -173,13 +177,18 @@ PASS(cover_count, S_ASM) {
     c->a3[i] = n;
 }
 
+// The packing in force at a token, for structs: as in Clang, the one at their `{` counts.
+inline uint pack_flag(constant Ctx *c, uint t, uint i) {
+    return c->lkind[t] == '{' ? c->so_pack[file_of(c->so_at, COUNT(c->st, S_RNG), i)] << LF_PACK : 0;
+}
+
 PASS(text_emit, S_ASM) {
     uint s = c->a2[i], to = c->a3[i], t = c->as_tok[i], at = c->lpos[t], flags = c->lflag[t];
     if (s == NONE) {
         if (to == (i + 1 < COUNT(c->st, S_ASM) ? c->a3[i + 1] : COUNT(c->st, S_TOK))) return; // inside a use
         c->t0[to] = t;
         c->at[to] = at;
-        c->tflag[to] = flags;
+        c->tflag[to] = flags | pack_flag(c, t, i);
         return;
     }
     uint n = c->seg_count[s], x = c->seg_head[s];
@@ -187,7 +196,7 @@ PASS(text_emit, S_ASM) {
         uint r = c->pool[x];
         c->t0[to + k] = r & REF;
         c->at[to + k] = at;
-        c->tflag[to + k] = k ? (r & F_SPACE ? LF_SPACE : 0) : flags;
+        c->tflag[to + k] = (k ? (r & F_SPACE ? LF_SPACE : 0) : flags) | pack_flag(c, r & REF, i);
         x = c->pool[x + 1];
     }
 }
@@ -209,7 +218,7 @@ PASS(unit_init, S_TU) {
     c->err_pos[i] = NONE;
     c->err_txt[i] = NONE;
     c->err_len[i] = 0;
-    c->tu_pack[i] = NONE;
+    c->w_pack[i] = c->w_packs[i] = 0;
     c->w_state[i] = 0;
     c->tu_rgs[i] = 0;
 }
@@ -253,13 +262,3 @@ PASS(inc_scan, S_DIR) {
 
 // Asks the host for headers. Errors do not count until all of them are here.
 ONCE(need_files) { if (COUNT(c->st, S_REQ)) c->st[ST_STATE] = STATE_NEED_FILES; }
-
-// Struct layout does not follow #pragma pack yet, so using it must not go unnoticed.
-PASS(pack_check, S_TU) {
-    uint t = c->tu_pack[i];
-    if (t == NONE || c->tu_err[i] != ULONG_MAX) return;
-    c->tu_err[i] = E_PACK;
-    c->err_pos[i] = c->err_txt[i] = c->lpos[t];
-    c->err_len[i] = c->llen[t];
-    atomic_inc(ATOMIC(c->link[L_ERRORS]));
-}

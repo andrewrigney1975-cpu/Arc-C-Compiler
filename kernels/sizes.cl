@@ -84,28 +84,39 @@ static uint align_of(constant Ctx *c, uint t) {
     }
 }
 
-// Lays out a struct or union the way MSVC does.
+// Lays out a struct or union the way Clang does for Windows. Its `{` has the packing.
 typedef struct { uint d, off, size, align, unit, unit_at, used; } Layout; // unit: the open bit-field unit
 
 static uint layout(constant Ctx *c, Work *w, Layout *s, uint t) {
     bool is_union = c->ty_kind[t] == R_UNION;
+    uint pack = c->tflag[t] >> LF_PACK, most = pack ? 1u << (pack - 1) : 16;
     for (; s->d != NONE; s->d = next_member(c, t, s->d + 1)) {
         uint d = s->d, ty = c->dcl_type[d], at = c->dcl_name[d] == NONE ? c->dcl_tok[d] : c->dcl_name[d], end = c->dcl_end[d];
         if (pending(c, ty, false, w->round)) return WAIT;
-        uint sz = size_of(c, ty), al = align_of(c, ty);
+        uint sz = size_of(c, ty), al = min(align_of(c, ty), most);
         if (sz == UNKNOWN && open_array(c, d) != NONE && next_member(c, t, d + 1) == NONE && !is_union) sz = 0; // flexible array
         if (sz == UNKNOWN || ty == TY_VOID || rec_kind(c, ty) == R_FUNC) { fail(c, at, E_INCOMPLETE); sz = 0; al = 1; }
         if (c->kind[end] == ':') {
             long bits;
             if (int_constant(c, w, init_end(c, end + 1), E_NOT_CONST, &bits) == NEED) return NEED;
             if (!is_int(ty) || bits < 0 || bits > sz * 8 || (bits == 0 && c->dcl_name[d] != NONE)) { fail(c, at, E_SIZE); bits = 1; }
-            if (bits == 0) { s->unit = 0; continue; }
+            if (bits == 0) { // ends a unit and aligns what follows; without an open unit it does nothing
+                if (!s->unit) continue;
+                s->unit = 0;
+                if (is_union) s->size = max(s->size, sz);
+                else {
+                    s->off = (s->off + al - 1) & ~(al - 1);
+                    s->size = max(s->size, s->off);
+                    s->align = max(s->align, al);
+                }
+                continue;
+            }
             if (is_union || s->unit != sz || s->used + bits > sz * 8) {
                 s->unit = sz;
                 s->used = 0;
                 s->unit_at = is_union ? 0 : (s->off + al - 1) & ~(al - 1);
                 s->off = s->unit_at + sz;
-                s->align = max(s->align, al);
+                if (!is_union) s->align = max(s->align, al); // in a union, bit-fields have no alignment
             }
             c->dcl_off[d] = s->unit_at;
             c->dcl_bits[d] = s->used | (uint)bits << 8;

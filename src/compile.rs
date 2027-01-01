@@ -153,7 +153,7 @@ impl Input {
             (FILE, files), (RAW, bytes), (SRC, bytes + bytes / 8 + 4096), (RCHUNK, chunks), (CHUNK, chunks + chunks / 8 + 16),
             (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
-            (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 256 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
+            (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
             (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
@@ -397,8 +397,6 @@ fn read_requests(d: &Done, s: &Status) -> Result<Vec<Request>> {
 }
 
 fn compile_passes(p: &mut Pipe) -> Result<()> {
-    p.pass(TU, "pack_check", 0)?;
-    checkpoint(p, false)?;
     syntax(p)?;
     for phase in 0..2 { declarations(p, phase)?; }
     resolve_types(p)?;
