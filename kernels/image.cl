@@ -107,7 +107,7 @@ ONCE(image_headers) {
 
     // Entry code: __getmainargs(&argc, &argv, &env, 0, &info); exit(main(argc, argv, env));
     global uchar *t = out + HEADERS;
-    uint entry = l[L_CODE] - TEXT_RVA + c->off[c->dcl_end[l[L_MAIN]]];
+    uint entry = l[L_CODE] - TEXT_RVA + c->off[c->fn_item[c->fn[c->dcl_end[l[L_MAIN]]]]];
     put(t, 0x58ec8348, 4);            // sub rsp, 88
     put(t + 4, 0x30244c8d48UL, 5);    // lea rcx, [rsp+48]
     put(t + 9, 0x3824548d48UL, 5);    // lea rdx, [rsp+56]

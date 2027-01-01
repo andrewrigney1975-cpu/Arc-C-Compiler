@@ -336,7 +336,8 @@ impl Input {
             (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
-            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64), (REF, tokens / 16 + 64),
+            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64), (REF, tokens / 16 + 64), (SITE, tokens / 16 + 64),
+            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens + 32768), (ITEM, tokens + tokens / 2 + 32768),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -728,8 +729,36 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
 /// Rounds that look for what main reaches. Must match kernels/gen.cl.
 const LIVE_ROUNDS: u32 = 64;
 
-/// Every round each function gives one integer and one floating-point register to a variable.
-const REGISTER_ROUNDS: u32 = 8;
+/// How deep inlined calls can be inside each other. Must match kernels/gen.cl.
+const INLINE_ROUNDS: u32 = 6;
+
+/// Decides which calls are inlined, lists the code of every function with those in place, and gives variables registers.
+fn inline(p: &mut Pipe) -> Result<()> {
+    p.pass(FUNC, "inline_clear", 0)?;
+    p.pass(TOK, "site_flag", 0)?;
+    p.compact(TOK, SITE, "t2", "t1", "si_tok")?;
+    for _ in 0..INLINE_ROUNDS {
+        p.pass(SITE, "site_round", 0)?;
+        p.pass(FUNC, "func_round", 0)?;
+    }
+    p.pass(TOK, "site_clear", 0)?;
+    p.pass(SITE, "site_mark", 0)?;
+    p.scan(TOK, TMP, "t0", "seq")?;
+    p.scan(TOK, TMP, "t1", "seq_inst")?;
+    p.scan(TOK, TMP, "t2", "seq_var")?;
+    p.pass(REF, "ref_need", 0)?;
+    p.pass(FUNC, "roots", 0)?;
+    p.scan(FUNC, INST, "add_insts", "fn_inst")?;
+    p.scan(FUNC, ITEM, "add_items", "fn_item")?;
+    p.scan(FUNC, IVAR, "add_vars", "fn_var")?;
+    p.pass(INST, "instances", 0)?;
+    p.pass(ITEM, "items", 0)?;
+    p.pass(INST, "results", 0)?;
+    p.pass(IVAR, "var_spots", 0)?;
+    p.pass(IVAR, "var_weights", 0)?;
+    p.pass(IVAR, "var_ranks", 0)?;
+    p.pass(IVAR, "var_registers", 0)
+}
 
 fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "live_clear", 0)?;
@@ -763,7 +792,7 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(TOK, "temps", 0)?;
     p.scan(TOK, TEMPS, "t0", "tmp_off")?;
     p.pass(FUNC, "frames", 0)?;
-    p.pass(DCL, "local_offsets", 0)?;
+    p.pass(TOK, "named_results", 0)?;
     p.pass(FUNC, "param_offsets", 0)?;
     p.pass(TOK, "slot_delta", 0)?;
     p.scan(TOK, TMP, "t1", "sd")?;
@@ -771,20 +800,16 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.scan(TOK, TMP, "t0", "eff")?;
     p.pass(TOK, "fold_nodes", 0)?;
     p.pass(TOK, "frame_needs", 0)?;
-    for round in 0..REGISTER_ROUNDS {
-        p.pass(FUNC, "pick_clear", round)?;
-        p.pass(DCL, "pick_vote", 0)?;
-        p.pass(FUNC, "pick_take", 0)?;
-    }
     checkpoint(p, true)?;
-    p.pass(TOK, "gen_code", 0)?;
-    p.scan(TOK, CODE, "t0", "off")?;
+    inline(p)?;
+    p.pass(ITEM, "gen_code", 0)?;
+    p.scan(ITEM, CODE, "it_len", "off")?;
     p.one("image_layout", "ctx 0")?;
     p.pass(OUT, "image_clear", 0)?;
     p.recheck();
     p.one("image_headers", "ctx 0")?;
     p.pass(DCL, "data_places", 0)?;
-    p.pass(TOK, "gen_code", 1)?;
+    p.pass(ITEM, "gen_code", 1)?;
     p.pass(TOK, "write_strings", 0)?;
     p.pass(DCL, "dup_clear", 0)?;
     p.pass(TOK, "dup_objects", 0)?;

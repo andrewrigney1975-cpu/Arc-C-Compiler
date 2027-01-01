@@ -80,13 +80,13 @@ GPU time leaves out starting up and copying data. Small files gain little: start
 
 | Compiler | Compile | Machine code | Run |
 |---|---|---|---|
-| arccc | 169 ms | 26,041 bytes | 15.8 s |
+| arccc | 167 ms | 41,163 bytes | 8.1 s |
 | arccc before optimisation | 148 ms | 63,603 bytes | 40.2 s |
 | Clang `-O0` | 143 ms | 46,616 bytes | 15.3 s |
 | Clang `-O2` | 268 ms | 31,976 bytes | 3.2 s |
 
-Clang links to the DLLs of the C library here, as arccc does. arccc has [only begun to optimise](docs/DESIGN.md#12-milestones), so its
-programs are slower. Its strength is compiling large sources.
+Clang links to the DLLs of the C library here, as arccc does. arccc [does some of the same optimisations](docs/DESIGN.md#12-milestones), so its
+programs run faster than unoptimised ones but slower than `-O2`. Its strength is compiling large sources.
 
 ## Requirements
 

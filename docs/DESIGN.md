@@ -457,10 +457,27 @@ may overwrite these registers, so the others stay in their slots as raw bits, an
 
 **Variables in registers.** Numbers and pointers whose address is never taken, and which are not `volatile`, may live in a register, as may the addresses of
 structs passed by address. Each use counts 8 times as much for every loop around it. Slots take the preserved integer registers from the first on, and
-variables get what is left from the last on, plus `xmm6` to `xmm13`. In each of 8 rounds (`pick_...`) every function gives one register of each kind to its most used
-variable that has none. Each keeps its register for the whole function, so there is no analysis of lifetimes. Folding is decided before this, and does not depend on it.
+variables get what is left from the last on, plus `xmm6` to `xmm15`. Each keeps its register for the whole function or inlined call, so there is no analysis
+of lifetimes. Folding is decided before this, and does not depend on it.
+
+**Inlining.** Code is not generated from tokens directly but from `ITEM`, which has a row for each token of each *instance*: a copy of a function's code, either
+its own or one inlined at a call. Everything up to then depends only on the token, and everything that differs between copies (labels, the frame, registers) is
+in the tables of instances.
+
+- *Which calls.* A function is inlined at all its calls or at none. `func_round` decides from the leaves up, in 6 rounds: a function is inlined if what it adds,
+  with everything inlined in it, stays under a limit. Functions that can call themselves are never decided, so they are not inlined. The limit falls as the
+  number of calls grows, so the tables never need more than half as many rows again, plus a constant.
+- *Where the rows go.* The sizes are known per function, so three scans over the tokens say where each instance and item starts. Every row then finds by itself
+  which token of which call it is, going down at most 6 calls with a binary search in each (`descend`). Instances come in the order of their code: the body follows
+  the stored arguments, and the rest of the call's `)` follows the body. So one scan still gives all offsets.
+- *Variables.* `spot_of` finds what each variable really is. A parameter that is never changed is the argument itself, if that is a variable or a struct at a
+  known place. A variable that every `return` returns is the place of the result. So `add(a, b)` copies neither its arguments nor its result.
+- *Frames.* Instances use the frame of the function around them, and calls that follow each other share their part of it, as well as registers. Slots go on from
+  the call's own slot. Functions that are only ever inlined get no code of their own.
 
 ### 9.2 Emission
+
+These steps are for one instance. Its tokens are rows of `ITEM`.
 
 1. A token emits its own code first: branches for `if`, `&&`, `?`, and so on.
 2. Then come the nodes that end at that token, innermost first, and then the back-jumps of loops that end there.
