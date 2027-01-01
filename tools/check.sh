@@ -21,6 +21,10 @@ python tools/tablefuzz.py target/lists 40 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe --c99 target/lists/*.c
 python tools/bitfuzz.py target/bits 40 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe target/bits/*.c
+# Then the same programs on the GPU, which must make the same code.
+python tools/samecode.py target/release/arccc.exe --c99 tests/c/*.c bench/*.c target/lists/*.c
+python tools/samecode.py target/release/arccc.exe --c11 tests/c11/*.c target/generic/*.c
+python tools/samecode.py target/release/arccc.exe tests/c23/*.c target/constants/*.c target/inferred/*.c target/bits/*.c
 cargo test --no-fail-fast
 python tools/fuzz.py target/release/arccc.exe "${1:-200}" "${2:-1}"
 python tools/ppfuzz.py target/release/arccc.exe 60 "${2:-1}"

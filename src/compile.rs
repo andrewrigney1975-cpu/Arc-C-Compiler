@@ -756,6 +756,10 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(FUNC, "param_offsets", 0)?;
     p.pass(TOK, "slot_delta", 0)?;
     p.scan(TOK, TMP, "t1", "sd")?;
+    p.pass(TOK, "places", 0)?;
+    p.pass(TOK, "effects", 0)?;
+    p.scan(TOK, TMP, "t0", "eff")?;
+    p.pass(TOK, "fold_nodes", 0)?;
     p.pass(TOK, "frame_needs", 0)?;
     checkpoint(p, true)?;
     p.pass(TOK, "gen_code", 0)?;

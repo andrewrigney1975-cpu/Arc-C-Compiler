@@ -43,7 +43,7 @@ Built with arccc and with Clang, it writes exactly the same image:
 
 C99 is the default. `-std=c11` adds the language features of C11, including `_Generic`. `-std=c23` adds those of C23: its literals,
 preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto`, `nullptr`, `#embed`, `_BitInt` up to 64 bits, and its library.
-All [planned milestones](docs/DESIGN.md#12-milestones) are done. What works:
+Work continues on faster programs, as [milestone 13](docs/DESIGN.md#12-milestones). What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
@@ -55,7 +55,7 @@ All [planned milestones](docs/DESIGN.md#12-milestones) are done. What works:
 
 What does not:
 
-- Optimisation of the generated code, and debug information
+- Most optimisations of the generated code, and debug information
 - Object files and libraries. All sources are compiled together
 - Microsoft or GNU extensions. Microsoft's own headers preprocess correctly but do not compile
 - `<complex.h>`, threads, and atomics
@@ -80,12 +80,13 @@ GPU time leaves out starting up and copying data. Small files gain little: start
 
 | Compiler | Compile | Machine code | Run |
 |---|---|---|---|
-| arccc | 148 ms | 63,603 bytes | 40.2 s |
+| arccc | 173 ms | 38,079 bytes | 30.0 s |
+| arccc before optimisation | 148 ms | 63,603 bytes | 40.2 s |
 | Clang `-O0` | 143 ms | 46,616 bytes | 15.3 s |
 | Clang `-O2` | 268 ms | 31,976 bytes | 3.2 s |
 
-Clang links to the DLLs of the C library here, as arccc does. arccc does not optimise yet, so its programs are larger
-and slower. Its strength is compiling large sources.
+Clang links to the DLLs of the C library here, as arccc does. arccc has [only begun to optimise](docs/DESIGN.md#12-milestones), so its
+programs are slower. Its strength is compiling large sources.
 
 ## Requirements
 

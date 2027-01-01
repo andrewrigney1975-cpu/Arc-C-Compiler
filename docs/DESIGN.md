@@ -18,7 +18,7 @@ Statements marked **[estimate]** are reasoning, and need measuring before we rel
 | D7 | V1 diagnostics report only the first error in each file, with line and column. |
 | D8 | Strictly C99 until M7. No GNU or MSVC extensions before then. |
 
-**Not goals for v1:** optimised output, C11 and later (since added), inline assembly, debug info, `.obj`/`.lib`
+**Not goals for v1:** optimised output (M13 adds some), C11 and later (since added), inline assembly, debug info, `.obj`/`.lib`
 files, `windows.h`, and beating CPU compilers on one small file.
 
 ## 2. Target machine
@@ -440,7 +440,13 @@ Pareas's register allocator walked each function sequentially and dominated its 
 The seven slot registers are preserved across calls under the Windows x64 convention, so temporaries survive
 calls without extra work. Floating-point temporaries travel through the same slots as raw bits.
 
-The output will be roughly like `-O0` code. Later improvements, such as keeping locals in registers, replace this one pass.
+Functions save only the slot registers they use.
+
+**Operands used in place.** `places` finds the nodes that name a place in memory at a fixed distance from a variable or from a pointer in a slot, such as
+`p->a[2].x`. `fold_nodes` then marks nodes whose user can take the place, its value, or a constant directly as an x86 operand. These emit no code, but keep
+their slot number, so slots need no second count. A value is then read later than in its turn, so that is allowed only if nothing between it and its user has a
+side effect; `effects` counts those, and a scan makes the test one subtraction. Comparisons that decide a branch leave their result in the flags.
+Operators with a known value become that constant, and their operands produce nothing.
 
 ### 9.2 Emission
 
@@ -518,6 +524,11 @@ correctly, but declare things with language extensions that the parser does not 
 | M12.1 | Large tables of structs, or with designators, placed in parallel | Random tables match Clang; no pass grows with the length of a table |
 | M12.2 | `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, and the rest of `<wchar.h>` and `<wctype.h>` | Matches Clang, or independent checks where its library lacks them |
 | M12.3 | The missing library functions listed under M11 | As M12.2 |
+| M13.1 | Operands used in place, fused comparisons, fewer saved registers | All tests pass; `tools/bench.py` shows the gain, as for the rest of M13 |
+| M13.2 | Cheaper calls: fewer copies of structs, and results built in place | |
+| M13.3 | Floating-point temporaries in `xmm` registers | |
+| M13.4 | Local variables in registers | |
+| M13.5 | Small functions inlined, if the token-order layout allows it | |
 
 M0 to M12 are done:
 

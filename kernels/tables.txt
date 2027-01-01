@@ -92,4 +92,7 @@ REF    uint   ref_tok ref_from ref_to
 TOK    uint   nocode sd off str_off tmp_off
 IMP    uint   imp_slot
 TOK    uint   self_len exit_len
+# Nodes whose users read them where they are: in a variable, or where a slot points to. eff counts side effects before a token
+TOK    uchar  pl_kind fold
+TOK    uint   pl_dcl pl_off eff
 OUT    uchar  out
