@@ -15,3 +15,5 @@ date,commit,compiler,program,compile_ms,exe_bytes,code_bytes,run_s,note
 2027-01-01,415f142+,arccc,integers,158,3584,1806,0.50,variables in registers
 2027-01-02,d8bed46+,arccc,spheres,167,44032,41163,8.12,inlined small functions
 2027-01-02,d8bed46+,arccc,integers,159,3584,1942,0.48,inlined small functions
+2027-01-02,6e20a0b+,arccc,spheres,240,39936,36884,6.88,structs in registers; direct jumps; sqrt inline
+2027-01-02,6e20a0b+,arccc,integers,171,3584,2004,0.50,structs in registers; direct jumps; sqrt inline

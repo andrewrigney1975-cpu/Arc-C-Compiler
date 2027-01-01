@@ -26,6 +26,7 @@ static bool is_argument(constant Ctx *c, uint t) {
 #define CF_PLAIN 1  // the function has a prototype and no variable arguments
 #define CF_RETURN 2 // the result goes where this function's own result goes
 #define CF_VAR 4    // the result goes to the local variable that it initialises or is assigned to
+#define CF_SQRT 16  // a single instruction
 #define CF_COPY 8   // a struct passed by address, of which the function needs its own copy
 // Size of the frame temporary that node t needs, a multiple of 8.
 static uint temp_size(constant Ctx *c, uint t) {
@@ -61,7 +62,7 @@ static void rr(Out *o, uint wide, uint op, uint reg, uint rm) {
     b1(o, op & 255);
     b1(o, 0xc0 | (reg & 7) << 3 | (rm & 7));
 }
-enum { PL_NONE, PL_VAR, PL_PTR, PL_SLOT }; // pl_kind: in a variable, where a pointer variable points, where a slot points
+enum { PL_NONE, PL_VAR, PL_PTR, PL_TEMP, PL_SLOT }; // pl_kind: in a variable, where a pointer variable points, in the result of call pl_dcl, where a slot points
 #define V_WRITTEN 1 // dcl_var: assigned to after its initialisation
 #define V_ESCAPES 2 // its address is taken, so others may read or write it
 #define V_REG 4     // may live in a register
@@ -305,6 +306,68 @@ static uint func_offset(constant Ctx *c, uint dcl) {
 }
 static uint var_offset(constant Ctx *c, uint dcl) { return c->dcl_loc[c->dcl_def[dcl]] - c->link[L_CODE]; }
 
+// ---- Structs in pieces ---------------------------------------------------------
+
+// A local or temporary struct that is passed by address, and has only a few plain members, has a row of IVAR for each
+// member. These may be in registers, unless something needs the address of the whole struct (iv_mem). They follow the rows of
+// the instance's variables: first those of the variables, then those of the temporary objects.
+static uint temp_home(constant Ctx *c, uint n, uint t);
+inline uint pieces(constant Ctx *c, uint ty) { return is_struct(c, ty) && by_address(c, ty) ? c->sp_n[ty - TY_REC] : 0; }
+inline uint piece_member(constant Ctx *c, uint ty, uint k) { return c->sp_first[ty - TY_REC] + k; } // its DCL row
+// The piece of struct type ty at an offset.
+static uint piece_at(constant Ctx *c, uint ty, uint off) {
+    uint n = pieces(c, ty);
+    for (uint k = 0; k < n; k++) { uint d = piece_member(c, ty, k); if (c->dcl_kind[d] == D_MEMBER && c->dcl_off[d] == off) return k; }
+    return NONE;
+}
+inline bool is_reference(constant Ctx *c, uint d) { return c->dcl_kind[d] == D_PARAM && by_address(c, c->dcl_type[d]); } // a struct passed by address
+inline bool is_volatile(constant Ctx *c, uint d) { return (c->dcl_qual[d] & 2) || (!IS_PTR(c->dcl_type[d]) && (decl_flags(c, d) & DF_VOLATILE)); }
+static uint var_pieces(constant Ctx *c, uint d) {
+    return c->dcl_kind[d] != D_VAR || has_storage(c, d) || !c->dcl_fun[d] || (c->dcl_var[d] & V_ESCAPES) || c->dcl_align[d] == 16 || is_volatile(c, d) ? 0 : pieces(c, c->dcl_type[d]);
+}
+static uint temp_pieces(constant Ctx *c, uint t) { return c->nocode[t] || c->role[t] == N_LITERAL || !temp_size(c, t) ? 0 : pieces(c, c->ty[t]); }
+inline uint var_row(constant Ctx *c, uint n, uint d) { return c->in_var[n] + d - c->fn_dcl[c->in_fn[n]]; }
+// The first row of the pieces of variable d, or of temporary object t, of instance n; NONE if it has none.
+static uint var_object(constant Ctx *c, uint n, uint d) {
+    uint f = c->in_fn[n];
+    return var_pieces(c, d) ? c->in_var[n] + c->fn_dcls[f] + c->dcl_pc[d] - c->dcl_pc[c->fn_dcl[f]] : NONE;
+}
+static uint temp_object(constant Ctx *c, uint n, uint t) {
+    uint f = c->in_fn[n];
+    return temp_pieces(c, t) ? c->in_var[n] + c->fn_dcls[f] + c->fn_dpc[f] + c->tok_pc[t] - c->tok_pc[c->func_tok[f]] : NONE;
+}
+static uint result_var(constant Ctx *c, uint t, uint *off);
+// The pieces of the struct that node t stands for, in instance n.
+static uint node_object(constant Ctx *c, uint n, uint t) {
+    uint b = strip_groups(c, t), k = c->pl_kind[b], off = 0;
+    if (!pieces(c, c->ty[b])) return NONE;
+    if (c->role[b] == N_CALL) {
+        uint flags = c->calls[b];
+        if (flags & CF_RETURN) return c->in_obj[n];
+        if (!(flags & CF_VAR)) return temp_object(c, n, b);
+        uint d = result_var(c, b, &off);
+        return off ? NONE : c->iv_obj[var_row(c, n, d)];
+    }
+    if (c->pl_off[b] || !(k == PL_VAR || k == PL_PTR)) return NONE;
+    uint d = c->pl_dcl[b];
+    return has_storage(c, d) || (k == PL_PTR && !is_reference(c, d)) ? NONE : c->iv_obj[var_row(c, n, d)];
+}
+// The same, or NONE if the struct must be in memory.
+static uint split_object(constant Ctx *c, uint n, uint t) {
+    uint row = node_object(c, n, t);
+    return row != NONE && c->iv_mem[row] ? NONE : row;
+}
+// The row of the member that node t is, if it has one.
+static uint node_piece(constant Ctx *c, uint n, uint t) {
+    uint k = c->pl_kind[t], d = c->pl_dcl[t], ty, row;
+    if (!is_scalar(c->ty[t])) return NONE;
+    if (k == PL_TEMP) { row = temp_object(c, n, d); ty = c->ty[d]; }
+    else if ((k == PL_VAR && !has_storage(c, d) && is_struct(c, c->dcl_type[d])) || (k == PL_PTR && is_reference(c, d))) { row = c->iv_obj[var_row(c, n, d)]; ty = c->dcl_type[d]; }
+    else return NONE;
+    uint at = row == NONE ? NONE : piece_at(c, ty, c->pl_off[t]);
+    return at == NONE ? NONE : row + at;
+}
+
 // ---- Operands ----------------------------------------------------------------
 
 // Where the value of an expression is when its user needs it: in a register, a number, in memory, or the address of something
@@ -316,6 +379,7 @@ typedef struct { uint kind, reg, disp, type; bool wide; ulong v; } Arg; // reg: 
 #define F_FLAGS 2  // a comparison that leaves its result in the flags
 #define F_UNUSED 4 // the value is not needed
 #define F_XMM 8    // a floating-point value in xmm(2 + slot) instead of the slot, which no call may come between
+#define F_JUMPS 16 // part of a condition: its operands jump to where the whole condition leads
 #define XMM 32     // as a register number: plus n for xmmN
 
 inline bool is_imm(constant Ctx *c, uint t) { // not `&x` of a constexpr x
@@ -325,12 +389,17 @@ static Arg slot_arg(Out *o, uint s) {
     Arg a = {s < 7 ? A_REG : A_MEM, s < 7 ? slot_reg[s] : RBP, s < 7 ? 0 : o->spill - 8 * (s - 7), TY_ULLONG, false, 0};
     return a;
 }
-// Where variable d is: a register, or its address.
+// Where the variable or piece of a row of IVAR is: a register, or its address.
+static Arg row_arg(Out *o, uint row) {
+    uint own = o->c->iv_reg[row];
+    Arg a = {own >= XMM ? A_XMM : own ? A_REG : A_ADDR, own ? own & 31 : RBP, own ? 0 : o->c->iv_loc[row], o->c->iv_ty[row], false, 0};
+    return a;
+}
+// The same for variable d.
 static Arg var_arg(Out *o, uint d) {
     constant Ctx *c = o->c;
-    bool fixed = has_storage(c, d);
-    uint row = fixed ? 0 : c->iv_use[o->var + d], own = fixed ? 0 : c->iv_reg[row];
-    Arg a = {own >= XMM ? A_XMM : own ? A_REG : A_ADDR, own ? own & 31 : fixed ? RIP : RBP, own ? 0 : fixed ? var_offset(c, d) : c->iv_loc[row], TY_VOID, false, 0};
+    if (!has_storage(c, d)) return row_arg(o, c->iv_use[o->var + d]);
+    Arg a = {A_ADDR, RIP, var_offset(c, d), TY_VOID, false, 0};
     return a;
 }
 // Where pointer variable d points, or where struct parameter d is, which is passed by address.
@@ -338,7 +407,7 @@ static Arg target_arg(Out *o, uint d, uint scratch) {
     constant Ctx *c = o->c;
     uint i = o->var + d, row = c->iv_use[i];
     Arg a = {A_ADDR, RBP, c->iv_loc[i], TY_VOID, false, 0};
-    if (c->iv_frame[i]) return a;
+    if (c->iv_frame[i] && is_reference(c, d)) return a;
     a.disp = c->iv_off[i];
     a.reg = c->iv_reg[row];
     if (!a.reg) { mem(o, 1, 0x8b, scratch, RBP, c->iv_loc[row]); a.reg = scratch; }
@@ -347,9 +416,11 @@ static Arg target_arg(Out *o, uint d, uint scratch) {
 // The address of place t, whose slot is s, or the register it is. scratch may receive a pointer that is in the frame.
 static Arg place_arg(Out *o, uint t, uint s, uint scratch) {
     constant Ctx *c = o->c;
-    uint k = c->pl_kind[t];
+    uint k = c->pl_kind[t], piece = node_piece(c, o->inst, t);
     Arg a = {A_ADDR, s < 7 ? slot_reg[s] : scratch, 0, TY_VOID, false, 0};
-    if (k == PL_VAR) a = var_arg(o, c->pl_dcl[t]);
+    if (piece != NONE) { a = row_arg(o, piece); a.type = c->ty[t]; return a; }
+    if (k == PL_TEMP) { a.reg = RBP; a.disp = temp_home(c, o->inst, c->pl_dcl[t]); }
+    else if (k == PL_VAR) a = var_arg(o, c->pl_dcl[t]);
     else if (k == PL_PTR) a = target_arg(o, c->pl_dcl[t], scratch);
     else if (s >= 7) get(o, scratch, s);
     if (a.kind == A_ADDR) a.disp += c->pl_off[t];
@@ -393,6 +464,7 @@ static void fetch(Out *o, uint reg, Arg a) {
 static void fetch_xmm(Out *o, uint x, Arg a, uint type) {
     if (a.kind == A_MEM) { b1(o, prefix(type == TY_FLOAT)); mem(o, 0, 0x0f10, x, a.reg, a.disp); return; }
     if (a.kind == A_XMM) { xmm_copy(o, x, a.reg); return; }
+    if (a.kind == A_IMM && !a.v) { rr(o, 0, 0x0f57, x, x); return; } // xorps
     if (a.kind == A_IMM) { load_imm(o, RAX, a.v); a.reg = RAX; }
     xmm_from(o, x, a.reg);
 }
@@ -409,6 +481,20 @@ static void store_arg(Out *o, Arg to, Arg v, uint type) {
     if (v.kind == A_XMM) { b1(o, prefix(type == TY_FLOAT)); mem(o, 0, 0x0f11, v.reg, to.reg, to.disp); return; }
     if (v.kind != A_REG) { fetch(o, RAX, v); v.reg = RAX; }
     store(o, v.reg, to.reg, to.disp, type);
+}
+// Copies a struct with pieces. Each side is the row of its pieces or, for NONE, an address in a register other than rax.
+static void copy_pieces(Out *o, uint ty, uint to, uint to_reg, uint from, uint from_reg) {
+    constant Ctx *c = o->c;
+    for (uint k = 0, n = pieces(c, ty); k < n && to != from; k++) {
+        uint d = piece_member(c, ty, k), as = c->dcl_type[d];
+        if (c->dcl_kind[d] != D_MEMBER) continue;
+        Arg a = {A_ADDR, to_reg, c->dcl_off[d], as, false, 0}, v = {A_ADDR, from_reg, c->dcl_off[d], as, false, 0};
+        if (to != NONE) a = row_arg(o, to + k);
+        if (from != NONE) v = row_arg(o, from + k);
+        v.type = as;
+        if (v.kind == A_ADDR) v.kind = A_MEM;
+        store_arg(o, a, v, as);
+    }
 }
 
 enum { X_ADD, X_OR, X_AND = 4, X_SUB, X_XOR, X_CMP };
@@ -624,19 +710,21 @@ static bool is_hidden(constant Ctx *c, uint n) {
     while (c->in_up[n] != NONE && (c->calls[c->in_call[n]] & CF_RETURN)) n = c->in_up[n];
     return c->in_up[n] == NONE;
 }
-enum { SP_ROW, SP_FRAME, SP_HIDDEN };
-typedef struct { uint kind, n, d, disp; } Spot; // SP_ROW: variable d of instance n, or disp bytes into it or what it points to
+enum { SP_ROW, SP_TEMP, SP_HIDDEN };
+typedef struct { uint kind, n, d, disp; } Spot; // disp bytes into variable d of instance n or what that points to, or into its temporary object d
 
 // Finds what variable d of instance n really is, or for NONE the place of the result. A parameter that is never changed is
-// the argument itself, if that is a variable or a temporary object. A variable that is always returned is the result.
+// the argument itself, if that is a variable, a member of one, or a temporary object. A variable that is always returned is the result.
 static Spot spot_of(constant Ctx *c, uint n, uint d) {
     uint off = 0;
+    bool member = false; // looking for a member of a struct
+    Spot self = {SP_ROW, n, d, 0};
     for (uint i = 0; i < 64; i++) {
         uint up = c->in_up[n], call = c->in_call[n];
         if (d == NONE) {
             if (up == NONE) { Spot s = {SP_HIDDEN, n, d, off}; return s; }
             uint flags = c->calls[call];
-            if (!(flags & (CF_RETURN | CF_VAR))) { Spot s = {SP_FRAME, n, d, temp_home(c, up, call) + off}; return s; }
+            if (!(flags & (CF_RETURN | CF_VAR))) { Spot s = {SP_TEMP, up, call, off}; return s; }
             if (flags & CF_VAR) d = result_var(c, call, &off);
             n = up;
             continue;
@@ -646,25 +734,37 @@ static Spot spot_of(constant Ctx *c, uint n, uint d) {
         if (c->dcl_kind[d] != D_PARAM) break;
         uint ty = c->dcl_type[d], hidden = by_address(c, c->ty[call]), a = argument(c, call, (c->dcl_loc[d] - 16) / 8 - hidden), b = strip_groups(c, a);
         uint k = c->pl_kind[b], v = c->pl_dcl[b];
+        bool object = (k == PL_VAR && !has_storage(c, v)) || (k == PL_PTR && is_reference(c, v)); // b is in a local variable
         if (by_address(c, ty)) {
             bool copied = c->calls[a] & CF_COPY;
-            if (copied || c->role[b] == N_CALL || c->role[b] == N_LITERAL) { Spot s = {SP_FRAME, n, d, temp_home(c, up, copied ? a : b) + off}; return s; }
-            if (!(k == PL_VAR && !has_storage(c, v)) && !(k == PL_PTR && c->dcl_kind[v] == D_PARAM && by_address(c, c->dcl_type[v]))) break;
+            if (copied || c->role[b] == N_CALL || c->role[b] == N_LITERAL) { Spot s = {SP_TEMP, up, copied ? a : b, off}; return s; }
+            if (!object) break;
             off += c->pl_off[b];
         } else {
-            if ((c->dcl_var[d] & (V_WRITTEN | V_ESCAPES | V_REG)) != V_REG || !(c->fold[a] & F_GONE) || is_imm(c, a) || c->role[b] != N_ID || !c->ld[b] || k != PL_VAR) break;
-            if (has_storage(c, v) || !(c->dcl_var[v] & V_REG) || c->dcl_type[v] != ty || needs_code(value_type(c, a), c->conv[a])) break;
+            if ((c->dcl_var[d] & (V_WRITTEN | V_ESCAPES | V_REG)) != V_REG || !(c->fold[a] & F_GONE) || is_imm(c, a) || !c->ld[b] || needs_code(value_type(c, a), c->conv[a])) break;
+            if (c->role[b] == N_DOT && c->ty[b] == ty && !bits_of(c, b)) {
+                if (k == PL_TEMP) { Spot s = {SP_TEMP, up, v, c->pl_off[b]}; return s; }
+                if (!object || (c->dcl_var[v] & V_ESCAPES) || is_volatile(c, v)) break;
+                member = true;
+                off = c->pl_off[b];
+            } else if (c->role[b] != N_ID || !object || !(c->dcl_var[v] & V_REG) || c->dcl_type[v] != ty) break;
         }
         d = v;
         n = up;
     }
     Spot s = {SP_ROW, n, d, off};
-    return s;
+    return member && is_reference(c, d) ? self : s; // not if the struct is where a pointer points
 }
-// Is argument t of an inlined call found without its address in a slot?
+// The frame offset of a spot that is not behind a pointer.
+static uint spot_home(constant Ctx *c, Spot s) { return (s.kind == SP_TEMP ? temp_home(c, s.n, s.d) : var_home(c, s.n, s.d)) + s.disp; }
+// The pieces of the struct at a spot, without regard to disp.
+static uint spot_object(constant Ctx *c, Spot s) { return s.kind == SP_TEMP ? temp_object(c, s.n, s.d) : s.kind == SP_ROW && c->dcl_kind[s.d] == D_VAR ? var_object(c, s.n, s.d) : NONE; }
+
+// Does nobody ask for the address of struct t, a call's result or an argument's copy? So it is for arguments of inlined calls and for f(x).y.
 static bool is_direct(constant Ctx *c, uint t) {
-    if (c->role[t] != N_CALL || !is_argument(c, t)) return false;
     uint p = c->parent[t];
+    if (c->role[t] == N_CALL) for (uint q = p; q != NONE; q = c->parent[q]) { if (c->role[q] == N_DOT) return true; if (c->role[q] != N_GROUP) break; }
+    if (!is_argument(c, t) || (c->role[t] != N_CALL && !(c->calls[t] & CF_COPY))) return false;
     while (c->role[p] == N_ARG) p = c->parent[p];
     return c->site[c->hi[p]] != 0;
 }
@@ -715,7 +815,8 @@ static void emit_call(Out *o, uint t, uint s) {
                 if (!(known & CF_PLAIN)) xmm_to(o, reg, k); // variadic functions look in both kinds of register
             } else fetch(o, reg, v);
         }
-        if (direct_call(c, fn)) {
+        if (known & CF_SQRT) b4(o, 0xc0510ff2); // sqrtsd xmm0, xmm0
+        else if (direct_call(c, fn)) {
             b1(o, 0xe8);
             b4(o, func_offset(c, c->use[fn]) - (o->at + o->n + 4));
         } else {
@@ -734,7 +835,7 @@ static void emit_call(Out *o, uint t, uint s) {
 static void emit_node(Out *o, uint t) {
     constant Ctx *c = o->c;
     uint r = c->role[t], k = c->kind[t], ty = c->ty[t], conv = c->conv[t], flags = c->fold[t];
-    if (flags & F_GONE) return;
+    if (flags & (F_GONE | F_JUMPS)) return;
     uint s = o->slot + c->sd[c->lo[t]], l = c->lc[t], x = c->rc[t];
     uint have = value_type(c, t);
     if (!needs_code(have, conv)) conv = TY_NONE;
@@ -745,6 +846,17 @@ static void emit_node(Out *o, uint t) {
         reg = s < 7 ? slot_reg[s] : RAX;
         load_imm(o, reg, c->cval[t]);
         if (s >= 7) put(o, s, RAX);
+        return;
+    }
+    bool copied = passed && (c->calls[t] & CF_COPY);
+    uint from = is_struct(c, ty) && r != N_CALL ? split_object(c, o->inst, t) : NONE;
+    if (from != NONE) { // no address is needed
+        if (!copied) return;
+        uint to = temp_object(c, o->inst, t);
+        if (to != NONE && c->iv_mem[to]) to = NONE;
+        if (to == NONE) mem(o, 1, 0x8d, R11, RBP, temp_offset(o, t));
+        copy_pieces(o, ty, to, R11, from, 0);
+        if (to == NONE && !is_direct(c, t)) { mem(o, 1, 0x8d, RAX, RBP, temp_offset(o, t)); put(o, s, RAX); }
         return;
     }
     bool in_xmm = flags & F_XMM, in_xmm0 = false, in_reg = false, in_rax = true; // else the value is already in the slot
@@ -879,13 +991,20 @@ static void emit_node(Out *o, uint t) {
             Arg v = arg_of(o, x, s + 1, R10), to = object_arg(o, l, s, R8);
             uint bits = bits_of(c, l);
             if (is_struct(c, ty)) { // the value is the left side's address
+                uint target = split_object(c, o->inst, l), source = split_object(c, o->inst, x);
                 if (c->calls[strip_groups(c, x)] & CF_VAR) { // already there
                     if (!(flags & F_UNUSED)) fetch(o, RAX, to);
                     break;
                 }
-                fetch(o, RAX, v);
-                fetch(o, RCX, to);
-                copy(o, size_of(c, ty));
+                if (target != NONE || source != NONE) {
+                    if (source == NONE) fetch(o, R10, v);
+                    if (target == NONE) fetch(o, R11, to);
+                    copy_pieces(o, ty, target, R11, source, R10);
+                } else {
+                    fetch(o, RAX, v);
+                    fetch(o, RCX, to);
+                    copy(o, size_of(c, ty));
+                }
                 if (!(flags & F_UNUSED)) { to = object_arg(o, l, s, R8); fetch(o, RAX, to); }
                 break;
             }
@@ -922,9 +1041,11 @@ static void emit_node(Out *o, uint t) {
         in_rax = true;
         if (!by_address(c, ty)) load(o, RAX, RAX, 0, unsigned_of_size(size_of(c, ty)));
         else if (c->calls[t] & CF_COPY) {
-            uint at = temp_offset(o, t);
+            uint at = temp_offset(o, t), to = temp_object(c, o->inst, t);
+            if (to != NONE && !c->iv_mem[to]) { rr(o, 1, 0x8b, R10, RAX); copy_pieces(o, ty, to, 0, NONE, R10); return; }
             mem(o, 1, 0x8d, RCX, RBP, at);
             copy(o, size_of(c, ty));
+            if (is_direct(c, t)) return;
             mem(o, 1, 0x8d, RAX, RBP, at);
         }
     }
@@ -997,9 +1118,33 @@ static void epilogue(Out *o) {
     b2(o, 0xc3c9); // leave; ret
 }
 
+// Where control goes if condition t, an operand of something with F_JUMPS, turns out true (or false).
+static uint condition_exit(Out *o, uint t, bool truth) {
+    constant Ctx *c = o->c;
+    for (;;) {
+        uint p = c->parent[t], r = p == NONE ? N_NONE : c->role[p];
+        if (p == NONE) break;
+        if (r == N_COND) return truth ? after_self(o, p) : after_self(o, c->rc[p]);
+        if (c->lc[p] == t && ((r == N_LAND && truth) || (r == N_LOR && !truth))) return after_self(o, p); // on to the right side
+        if (r == N_LNOT) truth = !truth;
+        t = p;
+    }
+    uint end = c->hi[t] + 1;
+    if (c->kind[end] == ';') return truth ? after_self(o, c->match[c->enc[end]]) : stmt_after(o, c->enc[end] - 1);
+    uint s = c->match[end] - 1;
+    if (c->kind[s] == K_WHILE && c->aux[s] != NONE) return truth ? label(o, c->aux[s]) : after_self(o, end);
+    if (truth) return after_self(o, end);
+    return c->kind[s] == K_IF && c->aux[s] != NONE ? after_self(o, c->aux[s]) : stmt_after(o, s);
+}
 // Jumps if the value of condition t, whose slot is s, is zero (or not).
 static void branch(Out *o, uint t, uint s, bool if_true, uint target) {
     constant Ctx *c = o->c;
+    for (;;) { // the parts before the last one have already jumped
+        uint b = strip_groups(c, t);
+        if (!(c->fold[b] & F_JUMPS)) break;
+        if (c->role[b] == N_LNOT) if_true = !if_true;
+        t = c->rc[b];
+    }
     uint cc = CC_NZ;
     if (c->fold[t] & F_FLAGS) {
         uint b = strip_groups(c, t), l = c->lc[b];
@@ -1010,7 +1155,8 @@ static void branch(Out *o, uint t, uint s, bool if_true, uint target) {
         if (a.kind == A_REG && !is_float(ty)) rr(o, is_wide(ty), 0x85, a.reg, a.reg);
         else { fetch(o, RAX, a); test_rax(o, ty); }
     }
-    if (c->role[c->hi[t] + 1] == N_LAND || c->role[c->hi[t] + 1] == N_LOR) { // the value if the other side is skipped; mov keeps the flags
+    uint next = c->hi[t] + 1;
+    if ((c->role[next] == N_LAND || c->role[next] == N_LOR) && !(c->fold[next] & F_JUMPS)) { // the value if the other side is skipped; mov keeps the flags
         load_imm(o, s < 7 ? slot_reg[s] : RAX, if_true);
         if (s >= 7) put(o, s, RAX);
     }
@@ -1025,9 +1171,20 @@ static void emit_init(Out *o, uint root) {
     uint ty = c->ini_ty[root], at = object_offset(o, c->ini_own[root]) + c->ini_off[root];
     if (c->calls[strip_groups(c, root)] & CF_VAR) return; // already there
     Arg v = arg_of(o, root, o->slot + c->sd[c->lo[root]], R10), to = {A_ADDR, RBP, at, ty, false, 0};
-    uint own = c->ini_own[root] & SYM_STR ? 0 : c->iv_reg[o->var + c->ini_own[root]];
-    if (own) { to.kind = own >= XMM ? A_XMM : A_REG; to.reg = own & 31; }
+    uint own = c->ini_own[root], row = own & SYM_STR ? NONE : c->iv_obj[o->var + own], piece = row == NONE || !is_scalar(ty) ? NONE : piece_at(c, c->dcl_type[own], c->ini_off[root]);
+    if (row != NONE && c->iv_mem[row]) row = NONE;
+    if (piece != NONE && row != NONE) to = row_arg(o, row + piece);
+    else if (!(own & SYM_STR) && is_scalar(c->dcl_type[own])) to = var_arg(o, own);
+    to.type = ty;
     if (is_scalar(ty) && !c->ini_bits[root]) { store_arg(o, to, v, ty); return; }
+    uint from = is_scalar(ty) ? NONE : split_object(c, o->inst, root);
+    if (c->ini_off[root] || (row != NONE && !pieces(c, ty))) row = NONE;
+    if (from != NONE || (row != NONE && !is_scalar(ty))) {
+        if (from == NONE) fetch(o, R10, v);
+        if (row == NONE) mem(o, 1, 0x8d, R11, RBP, at);
+        copy_pieces(o, ty, row, R11, from, R10);
+        return;
+    }
     fetch(o, RAX, v);
     if (is_scalar(ty)) { store_part(o, RBP, at, ty, c->ini_bits[root]); return; }
     uint n = size_of(c, ty);
@@ -1050,6 +1207,7 @@ static void emit_self(Out *o, uint t) {
     }
     uint k = c->kind[t], r = c->role[t];
     if ((r == N_LAND || r == N_LOR || r == N_COND) && is_imm(c, t)) return;
+    if ((r == N_LAND || r == N_LOR) && (c->fold[t] & F_JUMPS)) { branch(o, c->lc[t], o->slot + c->sd[c->lo[t]], r == N_LOR, condition_exit(o, t, r == N_LOR)); return; }
     if (r == N_LAND || r == N_LOR) { branch(o, c->lc[t], o->slot + c->sd[c->lo[t]], r == N_LOR, node_exit(o, t)); return; }
     if (r == N_COND) { branch(o, c->lc[t], o->slot + c->sd[c->lo[t]], false, after_self(o, c->rc[t])); return; }
     if (r == N_COLON) { jump(o, node_exit(o, c->parent[t])); return; }
@@ -1081,7 +1239,11 @@ static void emit_self(Out *o, uint t) {
         if (root == NONE) return;
         // Here eroot is the declaration. Clear objects that are filled piece by piece.
         uint ty = c->dcl_type[root];
-        if (c->kind[t + 1] == '{' || rec_kind(c, ty) == R_ARRAY) clear(o, c->iv_loc[o->var + root], size_of(c, ty));
+        uint row = c->iv_obj[o->var + root];
+        if (c->kind[t + 1] == '{' && row != NONE && !c->iv_mem[row]) {
+            Arg zero = {A_IMM, 0, 0, TY_ULLONG, false, 0};
+            for (uint k = 0, n = pieces(c, ty); k < n; k++) { uint d = piece_member(c, ty, k); if (c->dcl_kind[d] == D_MEMBER) store_arg(o, row_arg(o, row + k), zero, c->dcl_type[d]); }
+        } else if (c->kind[t + 1] == '{' || rec_kind(c, ty) == R_ARRAY) clear(o, c->iv_loc[o->var + root], size_of(c, ty));
         return;
     }
     if (k == ';' || k == ',') {
@@ -1104,6 +1266,16 @@ static void emit_self(Out *o, uint t) {
             if (!o->root && !c->in_hidden[o->inst] && c->role[b] == N_ID && c->use[b] == c->fn_named[o->f]) { if (!last) jump(o, exit); return; } // already there
             Arg v = arg_of(o, root, o->slot, R10);
             uint as = c->conv[root] != TY_NONE ? c->conv[root] : type;
+            uint to = c->in_obj[o->inst], from = split_object(c, o->inst, root);
+            if (to != NONE && c->iv_mem[to]) to = NONE;
+            if (by_address(c, type) && (to != NONE || from != NONE)) {
+                if (from == NONE) fetch(o, R10, v);
+                if (to == NONE) result_address(o, R11);
+                copy_pieces(o, type, to, R11, from, R10);
+                if (o->root) mem(o, 1, 0x8b, RAX, RBP, 16);
+                if (!last) jump(o, exit);
+                return;
+            }
             if (is_float(as)) fetch_xmm(o, 0, v, as); else fetch(o, RAX, v);
             if (is_struct(c, type)) {
                 uint n = size_of(c, type);
@@ -1281,7 +1453,7 @@ PASS(var_class, S_DCL) {
     bool address = k == D_PARAM && by_address(c, ty);
     if (!address) {
         if (!is_scalar(ty) || is_bitint(ty) || (c->dcl_var[i] & V_ESCAPES)) return;
-        if ((c->dcl_qual[i] & 2) || (!IS_PTR(ty) && (decl_flags(c, i) & DF_VOLATILE))) return;
+        if (is_volatile(c, i)) return;
         if (c->kind[e] == '=' && c->kind[e + 1] == '{') return; // cleared in memory first
     }
     c->dcl_var[i] |= V_REG;
@@ -1314,6 +1486,8 @@ PASS(call_facts, S_TOK) {
     Params q = params_begin(c, called_type(c, i));
     while (params_next(c, &q) != NONE) {}
     if (!q.variadic && !q.unprototyped) flags |= CF_PLAIN;
+    uint fn = strip_groups(c, c->lc[i]), callee = direct_call(c, fn) ? c->use[fn] : NONE;
+    if (callee != NONE && c->dcl_def[callee] == NONE && c->dcl_imp[callee] == IMPORT_SQRT && ty == TY_DOUBLE && c->aux[i] == 1 && (flags & CF_PLAIN)) flags |= CF_SQRT;
     uint t = i, d = NONE;
     while (c->parent[t] != NONE && c->role[c->parent[t]] == N_GROUP) t = c->parent[t];
     uint p = c->parent[t], k = c->kind[c->hi[t] + 1];
@@ -1345,18 +1519,41 @@ PASS(local_size, S_DCL) {
 }
 PASS(temps, S_TOK) { c->t0[i] = c->nocode[i] ? 0 : temp_size(c, i); }
 
+// Which structs are kept in pieces? sp_first and sp_n belong to the '{' of the type.
+#define MOST_PIECES 8
+PASS(piece_types, S_TOK) {
+    c->sp_n[i] = 0;
+    if (c->kind[i] != '{' || c->bk[i] != B_STRUCT || c->ty_kind[i] != R_STRUCT) return;
+    uint first = next_member(c, i, first_dcl(c, i)), last = first;
+    for (uint d = first; d != NONE; d = next_member(c, i, d + 1)) {
+        if (d - first >= MOST_PIECES || c->dcl_name[d] == NONE || !is_scalar(c->dcl_type[d]) || is_bitint(c->dcl_type[d]) || c->dcl_bits[d] || is_volatile(c, d)) return;
+        last = d;
+    }
+    if (first == NONE) return;
+    c->sp_first[i] = first;
+    c->sp_n[i] = last - first + 1;
+}
+PASS(var_piece_count, S_DCL) { c->t_bss[i] = var_pieces(c, i); }
+ONCE(piece_total) { c->link[L_PIECES] = COUNT(c->st, S_TMP); }
+PASS(temp_piece_count, S_TOK) { c->t0[i] = temp_pieces(c, i); }
+
 PASS(frames, S_FUNC) {
     uint t = c->func_tok[i], n = COUNT(c->st, S_DCL), a = first_dcl(c, t), b = first_dcl(c, c->match[t]);
     uint lo = a < n ? c->dcl_loc[a] : 0, hi = b < n ? c->dcl_loc[b] : COUNT(c->st, S_TMP);
     c->fn_base[i] = lo;
     c->fn_locals[i] = a < b ? hi - lo : 0;
     c->fn_temps[i] = c->tmp_off[c->match[t]] - c->tmp_off[t];
-    c->fn_vars[i] = b - c->fn_dcl[i];
+    uint first = c->fn_dcl[i];
+    c->fn_dcls[i] = b - first;
+    c->fn_dpc[i] = (b < n ? c->dcl_pc[b] : c->link[L_PIECES]) - c->dcl_pc[first];
+    c->fn_vars[i] = c->fn_dcls[i] + c->fn_dpc[i] + c->tok_pc[c->match[t] + 1] - c->tok_pc[t];
     c->fn_slots[i] = c->fn_args[i] = c->fn_named[i] = 0;
     c->fn_first[i] = NONE;
+    c->fn_goto[i] = 0;
 }
 // fn_named becomes the variable that every return of function i returns, for structs returned by address, else NONE.
 PASS(named_results, S_TOK) {
+    if (c->kind[i] == K_GOTO && !c->nocode[i]) atomic_or(ATOMIC(c->fn_goto[c->fn[i] - 1]), 1u);
     uint root = c->role[i] == N_SEP && c->kind[i] == ';' ? c->eroot[i] : NONE;
     if (root == NONE || c->nocode[i] || !c->lo[root] || c->kind[c->lo[root] - 1] != K_RETURN || !by_address(c, value_type(c, root))) return;
     uint b = strip_groups(c, root), d = c->role[b] == N_ID && c->kind[b] != K_VA ? c->use[b] : NONE, f = c->fn[i] - 1;
@@ -1400,6 +1597,7 @@ PASS(places, S_TOK) {
             t = strip_groups(c, l);
             continue;
         }
+        if (r == N_CALL && t != i && by_address(c, c->ty[t])) { c->pl_kind[i] = PL_TEMP; c->pl_dcl[i] = t; break; }
         if (r == N_ARROW || r == N_DEREF || t != i) c->pl_kind[i] = PL_SLOT;
         break;
     }
@@ -1408,8 +1606,28 @@ PASS(places, S_TOK) {
 // Counts what changes variables.
 PASS(effects, S_TOK) {
     uint r = c->role[i];
-    c->t0[i] = !c->nocode[i] && (r == N_CALL || r == N_ASSIGN || r == N_OPASSIGN || r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC);
+    c->t0[i] = !c->nocode[i] && ((r == N_CALL && !(c->calls[i] & CF_SQRT)) || r == N_ASSIGN || r == N_OPASSIGN || r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC);
 }
+
+// Is expression t, an entire one, what an if or a loop decides on?
+static bool is_decision(constant Ctx *c, uint t) {
+    uint q = c->hi[t] + 1, k = c->kind[q], e = c->enc[q];
+    if (k == ';') return e != NONE && c->kind[e] == '(' && c->aux2[e - 1] == q; // the condition of a for
+    return k == ')' && c->role[q] == N_SEP && (c->kind[c->match[q] - 1] == K_IF || c->kind[c->match[q] - 1] == K_WHILE);
+}
+// Does node t only decide where control goes, maybe as a part of a condition?
+static bool is_condition(constant Ctx *c, uint t) {
+    for (;;) {
+        uint p = c->parent[t];
+        if (p == NONE) return is_decision(c, t);
+        uint r = c->role[p];
+        if (is_imm(c, p)) return false;
+        if (r == N_COND) return c->lc[p] == t;
+        if (r != N_GROUP && r != N_LAND && r != N_LOR && r != N_LNOT) return false;
+        t = p;
+    }
+}
+inline bool jumps(constant Ctx *c, uint t) { uint r = c->role[t]; return (r == N_LAND || r == N_LOR || r == N_LNOT) && !is_imm(c, t) && is_condition(c, t); }
 
 // Does the user of node t, which is t's outermost pair of parentheses, get it through arg_of? If t is read late,
 // nothing in between may change a variable.
@@ -1420,7 +1638,8 @@ static bool is_taken(constant Ctx *c, uint t, bool number, bool late) {
     switch (r) {
         case N_DOT: return !number;
         case N_ARROW: case N_DEREF: return !number && c->pl_kind[p] == PL_PTR;
-        case N_COND: case N_LAND: case N_LOR: return c->lc[p] == t;
+        case N_LAND: case N_LOR: return c->lc[p] == t || jumps(c, p);
+        case N_COND: return c->lc[p] == t;
         case N_CALL: if (c->rc[p] != t) return false; break;
         case N_ARG:
             while (c->role[p] == N_ARG) p = c->parent[p];
@@ -1441,8 +1660,10 @@ static bool folds(constant Ctx *c, uint t) {
         if (reads && (bits_of(c, b) || spare_bits(c->ty[b]))) return false;
         if (needs_code(have, to) && !(reads && is_int(have) && !is_bitint(have) && !is_bitint(to) && is_wide(to))) return false;
     }
-    // Nothing but code that names it can change a variable that may be in a register, and C forbids that in between.
-    return is_taken(c, t, number, reads && !(c->pl_kind[q] == PL_VAR && (c->dcl_var[c->pl_dcl[q]] & V_REG)));
+    // Nothing but code that names it can change a variable whose address is not taken, and C forbids that in between.
+    bool mine = c->pl_kind[q] == PL_TEMP;
+    if (reads && (c->pl_kind[q] == PL_VAR || c->pl_kind[q] == PL_PTR)) { uint d = private_var(c, q); mine = d != NONE && !is_volatile(c, d); }
+    return is_taken(c, t, number, reads && !mine);
 }
 inline bool returns(constant Ctx *c, uint t) { return c->lo[t] && c->kind[c->lo[t] - 1] == K_RETURN; } // is t, an entire expression, a return value?
 PASS(fold_nodes, S_TOK) {
@@ -1451,6 +1672,7 @@ PASS(fold_nodes, S_TOK) {
     if (c->nocode[i] || r <= N_SEP || (r == N_ID && direct_call(c, i))) return;
     while (c->parent[t] != NONE && c->role[c->parent[t]] == N_GROUP) t = c->parent[t];
     if (folds(c, t)) { c->fold[i] = F_GONE; return; }
+    if (jumps(c, i)) { c->fold[i] = F_JUMPS; return; }
     uint b = strip_groups(c, t), p = c->parent[t], have = value_type(c, t), user = p == NONE ? N_NONE : c->role[p];
     if (is_float(c->conv[t] != TY_NONE ? c->conv[t] : have) && c->sd[c->lo[t]] < 4 && (i == b || i == t || c->role[i] == N_GROUP) && (t == b || !needs_code(have, c->conv[t]))
         && !((user == N_ASSIGN || user == N_OPASSIGN) && c->lc[p] == t) && !is_step(user) && user != N_ADDR && is_taken(c, t, false, true) && !(p == NONE && c->kind[c->hi[t] + 1] == ';' && c->ini_ty[t] == NONE && !returns(c, t))) {
@@ -1463,7 +1685,7 @@ PASS(fold_nodes, S_TOK) {
     bool control = k == ')' && c->role[q] == N_SEP;
     uint head = control ? c->kind[c->match[q] - 1] : 0;
     if (c->role[b] == N_BINARY && is_compare(c->kind[b]) && c->conv[t] == TY_NONE) {
-        bool tested = p == NONE ? loop || (control && (head == K_IF || head == K_WHILE)) : c->lc[p] == t && (c->role[p] == N_COND || c->role[p] == N_LAND || c->role[p] == N_LOR);
+        bool tested = is_condition(c, t) || (p != NONE && c->lc[p] == t && (c->role[p] == N_COND || c->role[p] == N_LAND || c->role[p] == N_LOR));
         uint l = c->lc[b], as = c->conv[l] != TY_NONE ? c->conv[l] : value_type(c, l);
         if (tested && !(is_float(as) && (c->kind[b] == T_EQ || c->kind[b] == T_NE))) c->fold[i] = i == b ? F_FLAGS : F_FLAGS | F_GONE;
     } else if (i == t && p == NONE && c->ini_ty[t] == NONE && (r == N_CALL || r == N_ASSIGN || r == N_OPASSIGN || is_step(r))) {
@@ -1484,7 +1706,7 @@ PASS(frame_needs, S_TOK) {
 // instance adds to the tables, with everything inlined in it. Round by round, functions whose calls are all decided are
 // decided themselves. Those that can call themselves never are.
 #define INLINE_ROUNDS 6 // must match src/compile.rs
-#define MOST_COST 400
+#define MOST_COST 600
 #define MOST_PARAMS 16
 enum { FS_OPEN, FS_INLINE, FS_CALL }; // fn_state
 
@@ -1613,7 +1835,6 @@ PASS(instances, S_INST) {
     c->in_slot[i] = w.slot;
     c->in_frame[i] = w.frame;
     c->in_nest[i] = w.nest;
-    c->in_gprs[i] = c->in_xmms[i] = 0;
     uint f = w.host;
     atomic_max(ATOMIC(c->hs_slots[f]), w.slot + c->fn_slots[w.f]);
     atomic_max(ATOMIC(c->hs_args[f]), c->fn_args[w.f]);
@@ -1629,74 +1850,217 @@ PASS(items, S_ITEM) {
 // ---- Where the variables of each instance live -------------------------------
 
 inline uint row_var(constant Ctx *c, uint n, uint i) { return c->fn_dcl[c->in_fn[n]] + i - c->in_var[n]; } // the DCL row of row i of IVAR
-inline bool is_reference(constant Ctx *c, uint d) { return c->dcl_kind[d] == D_PARAM && by_address(c, c->dcl_type[d]); }
 PASS(results, S_INST) {
     Spot s = spot_of(c, i, NONE);
     c->in_hidden[i] = s.kind == SP_HIDDEN;
-    c->in_result[i] = s.kind == SP_ROW ? var_home(c, s.n, s.d) + s.disp : s.disp;
+    c->in_result[i] = s.kind == SP_HIDDEN ? 0 : spot_home(c, s);
+    c->in_obj[i] = s.disp || !pieces(c, c->ty_child[c->dcl_type[c->fn_dcl[c->in_fn[i]]] - TY_REC]) ? NONE : spot_object(c, s);
+}
+// What piece row i belongs to: a variable, or else a temporary object, and which piece of it.
+typedef struct { uint n, d, k; bool temp; } Owner;
+static Owner owner_of_piece(constant Ctx *c, uint i) {
+    uint n = c->iv_inst[i], f = c->in_fn[n], k = i - c->in_var[n] - c->fn_dcls[f], first = c->fn_dcl[f], s = c->func_tok[f];
+    bool temp = k >= c->fn_dpc[f];
+    if (temp) k -= c->fn_dpc[f];
+    uint d = temp ? last_at_most(c->tok_pc, s, c->match[s], c->tok_pc[s] + k) : last_at_most(c->dcl_pc, first, first + c->fn_dcls[f] - 1, c->dcl_pc[first] + k);
+    Owner o = {n, d, k - (temp ? c->tok_pc[d] - c->tok_pc[s] : c->dcl_pc[d] - c->dcl_pc[first]), temp};
+    return o;
+}
+// The loops around the code that gives variable d, or temporary object d, of instance n its first value. NONE if it must keep
+// its place to the end of its block, because that code is part of the loop itself or control may go back anywhere.
+static uint decl_nest(constant Ctx *c, uint n, uint d, bool temp) {
+    if (c->fn_goto[c->in_fn[n]]) return NONE;
+    if (!temp && c->dcl_kind[d] == D_PARAM) return c->in_nest[n];
+    uint t = temp ? d : c->dcl_tok[d];
+    return !temp && c->kind[c->enc[t]] != '{' ? NONE : c->in_nest[n] + c->nest[t];
 }
 PASS(var_spots, S_IVAR) {
-    uint n = file_of(c->in_var, COUNT(c->st, S_INST), i), d = row_var(c, n, i), k = c->dcl_kind[d];
-    c->iv_use[i] = i;
-    c->iv_loc[i] = c->iv_off[i] = c->iv_weight[i] = 0;
-    c->iv_reg[i] = c->iv_frame[i] = 0;
+    uint n = file_of(c->in_var, COUNT(c->st, S_INST), i);
     c->iv_inst[i] = n;
+    c->iv_use[i] = c->iv_self[i] = i;
+    c->iv_loc[i] = c->iv_off[i] = c->iv_weight[i] = c->iv_flag[i] = 0;
+    c->iv_ty[i] = TY_NONE;
+    c->iv_last[i] = c->iv_nest[i] = 0;
+    c->iv_first[i] = NONE;
+    c->iv_obj[i] = NONE;
+    c->iv_reg[i] = c->iv_frame[i] = c->iv_mem[i] = 0;
+    if (i - c->in_var[n] >= c->fn_dcls[c->in_fn[n]]) {
+        Owner w = owner_of_piece(c, i);
+        c->iv_owner[i] = w.temp ? c->ty[w.d] : c->dcl_type[w.d];
+        uint m = piece_member(c, w.temp ? c->ty[w.d] : c->dcl_type[w.d], w.k);
+        c->iv_obj[i] = i - w.k;
+        c->iv_nest[i] = decl_nest(c, n, w.d, w.temp);
+        if (c->dcl_kind[m] != D_MEMBER) return;
+        c->iv_ty[i] = c->dcl_type[m];
+        c->iv_loc[i] = (w.temp ? temp_home(c, n, w.d) : var_home(c, n, w.d)) + c->dcl_off[m];
+        return;
+    }
+    uint d = row_var(c, n, i), k = c->dcl_kind[d], ty = c->dcl_type[d];
     if ((k != D_VAR && k != D_PARAM) || has_storage(c, d) || (k == D_PARAM && !c->dcl_weight[d] && c->in_up[n] != NONE)) return;
+    c->iv_ty[i] = is_reference(c, d) ? TY_ULLONG : ty;
+    c->iv_nest[i] = decl_nest(c, n, d, false);
     Spot s = spot_of(c, n, d);
-    if (s.kind == SP_FRAME) { c->iv_frame[i] = 1; c->iv_loc[i] = s.disp; return; }
-    if (s.n == n && s.d == d) { c->iv_loc[i] = var_home(c, n, d); return; }
-    if (is_scalar(c->dcl_type[d]) || is_reference(c, s.d)) {
-        c->iv_use[i] = c->in_var[s.n] + s.d - c->fn_dcl[c->in_fn[s.n]];
+    if (is_struct(c, ty) && !s.disp) c->iv_obj[i] = spot_object(c, s);
+    if (s.kind == SP_ROW && s.n == n && s.d == d) { c->iv_loc[i] = var_home(c, n, d); return; }
+    bool whole = s.kind == SP_ROW && (is_scalar(c->dcl_type[s.d]) || is_reference(c, s.d)); // a number, or a pointer
+    if (whole) {
+        c->iv_use[i] = var_row(c, s.n, s.d);
         c->iv_off[i] = s.disp;
         return;
     }
+    if (is_scalar(ty)) { // a member
+        uint row = spot_object(c, s), at = row == NONE ? NONE : piece_at(c, s.kind == SP_TEMP ? c->ty[s.d] : c->dcl_type[s.d], s.disp);
+        if (at != NONE) { c->iv_use[i] = row + at; return; }
+    }
     c->iv_frame[i] = 1;
-    c->iv_loc[i] = var_home(c, s.n, s.d) + s.disp;
+    c->iv_loc[i] = spot_home(c, s);
 }
-PASS(var_weights, S_IVAR) {
+
+// ---- Registers ---------------------------------------------------------------
+
+// Every use counts 8 times as much for each loop around it.
+inline uint use_weight(uint nest) { return 1u << 3 * min(nest, 6u); }
+PASS(var_weights, S_IVAR) { // storing arguments
     uint n = c->iv_inst[i], d = row_var(c, n, i);
-    if (!(c->dcl_var[d] & V_REG) || c->iv_frame[i]) return;
-    bool stored = c->in_up[n] != NONE && c->iv_use[i] == i && c->dcl_kind[d] == D_PARAM;
-    atomic_add(ATOMIC(c->iv_weight[c->iv_use[i]]), min(c->dcl_weight[d] + stored, 1u << 16) << 3 * min(c->in_nest[n], 4u));
+    if (i - c->in_var[n] >= c->fn_dcls[c->in_fn[n]] || c->dcl_kind[d] != D_PARAM || c->in_up[n] == NONE || !(c->dcl_var[d] & V_REG) || c->iv_frame[i] || c->iv_use[i] != i) return;
+    atomic_add(ATOMIC(c->iv_weight[i]), use_weight(c->in_nest[n]));
 }
-// Registers go to the variables used most in each instance, after those of the instances around it. Calls that follow each
-// other share registers. Only the first variables of a function are considered, so that huge functions stay fast.
-#define MOST_RANKED 2048
-#define GPRS 7
-#define XMMS 10 // xmm6 to xmm15
-inline bool wants_register(constant Ctx *c, uint i, uint d) {
-    return (c->dcl_var[d] & V_REG) && c->iv_use[i] == i && !c->iv_frame[i] && c->iv_weight[i] >= 3; // saving the register costs two instructions
+// Can the user of struct t, which is t's outermost pair of parentheses, do with its pieces?
+static bool takes_pieces(constant Ctx *c, uint t) {
+    uint p = c->parent[t];
+    if (p == NONE) return true;
+    uint r = c->role[p];
+    if (r == N_DOT) return true;
+    if (r == N_ASSIGN) return c->rc[p] == t || (c->fold[p] & F_UNUSED);
+    if (!is_argument(c, t)) return false;
+    while (c->role[p] == N_ARG) p = c->parent[p];
+    return (c->calls[t] & CF_COPY) || c->site[c->hi[p]];
 }
-PASS(var_ranks, S_IVAR) {
-    uint n = c->iv_inst[i], first = c->in_var[n], d = row_var(c, n, i), vars = min(c->fn_vars[c->in_fn[n]], (uint)MOST_RANKED), rank = 0;
-    c->iv_rank[i] = NONE;
-    if (i - first >= vars || !wants_register(c, i, d)) return;
-    bool x = is_float(c->dcl_type[d]);
-    for (uint j = first; j < first + vars; j++)
-        if (wants_register(c, j, d + j - i) && is_float(c->dcl_type[d + j - i]) == x && (c->iv_weight[j] > c->iv_weight[i] || (c->iv_weight[j] == c->iv_weight[i] && j < i))) rank++;
-    c->iv_rank[i] = rank;
-    atomic_inc(x ? ATOMIC(c->in_xmms[n]) : ATOMIC(c->in_gprs[n]));
-}
-// Registers that the instances around n take. Some are kept for the calls inside them.
-static uint taken_around(constant Ctx *c, uint n, bool x, uint all, uint *own) {
-    uint chain[INLINE_ROUNDS + 2], k = 0, used = 0;
-    for (; n != NONE && k < INLINE_ROUNDS + 2; n = c->in_up[n]) chain[k++] = n;
+// The row of ITEM in which the user of node t is done with it.
+static uint use_end(constant Ctx *c, uint n, uint t) {
+    uint base = c->in_item[n] - c->seq[c->func_tok[c->in_fn[n]]];
     for (;;) {
-        uint m = chain[--k], left = all - used;
-        bool inner = m + 1 < COUNT(c->st, S_INST) && c->in_up[m + 1] == m; // it has inlined calls
-        uint take = min(x ? c->in_xmms[m] : c->in_gprs[m], inner ? left - left / 3 : left);
-        if (!k) { *own = take; return used; }
-        used += take;
+        uint p = c->parent[t];
+        if (p == NONE) return base + c->seq[c->hi[t] + 1];
+        if (is_argument(c, t)) { // calls take their arguments before they start
+            while (c->role[p] == N_ARG) p = c->parent[p];
+            return base + c->seq[c->hi[p]];
+        }
+        t = p;
     }
 }
-PASS(var_registers, S_IVAR) {
-    if (c->iv_rank[i] == NONE) return;
-    uint n = c->iv_inst[i], f = c->in_host[n], own;
-    bool x = is_float(c->dcl_type[row_var(c, n, i)]);
-    uint at = taken_around(c, n, x, x ? XMMS : GPRS - min(c->hs_slots[f], (uint)GPRS), &own) + c->iv_rank[i];
-    if (c->iv_rank[i] >= own) return;
-    c->iv_reg[i] = x ? XMM + 6 + at : slot_reg[6 - at];
-    atomic_max(x ? ATOMIC(c->fn_xmms[f]) : ATOMIC(c->fn_gprs[f]), at + 1);
+// Code inside more loops than the first value may run again later, so it makes the value live to the end of its block.
+static void touch(constant Ctx *c, uint row, uint n, uint t, uint start, uint end) {
+    bool again = c->fn_goto[c->in_fn[n]] || c->iv_nest[row] != c->in_nest[n] + c->nest[t];
+    atomic_min(ATOMIC(c->iv_first[row]), start);
+    atomic_max(ATOMIC(c->iv_last[row]), again ? NONE : end);
+}
+static void touch_all(constant Ctx *c, uint row, uint n, uint t, uint start, uint end) {
+    for (uint k = 0, m = row == NONE ? 0 : pieces(c, c->iv_owner[row]); k < m; k++) touch(c, row + k, n, t, start, end);
+}
+PASS(row_uses, S_ITEM) {
+    uint t = c->it_tok[i], n = c->it_inst[i];
+    if (!(t & IT_AFTER) && !c->nocode[t] && c->eroot[t] != NONE) { // initialisers
+        uint root = c->eroot[t], own = c->kind[t] == '=' ? root : c->ini_ty[root] != NONE && !(c->ini_own[root] & SYM_STR) ? c->ini_own[root] : NONE;
+        if (own != NONE && c->dcl_kind[own] == D_VAR && !has_storage(c, own)) {
+            uint row = var_row(c, n, own);
+            touch(c, c->iv_use[row], n, t, i, i);
+            touch_all(c, c->iv_obj[row], n, t, i, i);
+        } else if (c->lo[root] && returns(c, root)) touch_all(c, c->in_obj[n], n, t, i, i); // the result
+    }
+    if ((t & IT_AFTER) || c->nocode[t] || c->role[t] <= N_SEP || c->kind[t] == K_VA) return;
+    uint weight = use_weight(c->in_nest[n] + c->nest[t]), r = c->role[t], d = r == N_ID ? c->use[t] : NONE;
+    if (r == N_ID && (c->dcl_kind[d] == D_VAR || c->dcl_kind[d] == D_PARAM) && (c->dcl_var[d] & V_REG)) {
+        uint row = var_row(c, n, d);
+        if (!c->iv_frame[row]) { atomic_add(ATOMIC(c->iv_weight[c->iv_use[row]]), weight); touch(c, c->iv_use[row], n, t, i, use_end(c, n, t)); }
+    }
+    if (is_scalar(c->ty[t])) {
+        uint piece = r == N_DOT ? node_piece(c, n, t) : NONE;
+        if (piece != NONE) { atomic_add(ATOMIC(c->iv_weight[piece]), weight); touch(c, piece, n, t, i, use_end(c, n, t)); }
+        return;
+    }
+    if (c->calls[t] & CF_COPY && !is_direct(c, t)) { // a function with its own frame gets the copy's address
+        uint copy = temp_object(c, n, t);
+        if (copy != NONE) atomic_or(ATOMIC(c->iv_flag[copy]), 1u);
+    }
+    if (c->calls[t] & CF_COPY) touch_all(c, temp_object(c, n, t), n, t, i, use_end(c, n, t));
+    if (r == N_GROUP) return;
+    uint row = node_object(c, n, t), x = t;
+    while (c->parent[x] != NONE && c->role[c->parent[x]] == N_GROUP) x = c->parent[x];
+    if (row != NONE && (!takes_pieces(c, x) || (r == N_CALL && !c->site[c->hi[t]]))) { atomic_or(ATOMIC(c->iv_flag[row]), 1u); return; }
+    uint end = use_end(c, n, t);
+    touch_all(c, row, n, t, r == N_CALL ? end : i, end); // the called function stores its result itself
+    uint p = c->parent[x];
+    if (p != NONE && (c->role[p] == N_DOT || (is_argument(c, x) && !(c->calls[x] & CF_COPY)))) return; // not copied
+    for (uint k = 0, m = pieces(c, c->ty[t]), to = p != NONE && is_argument(c, x) ? temp_object(c, n, x) : NONE; k < m; k++) {
+        if (row != NONE) atomic_add(ATOMIC(c->iv_weight[row + k]), weight);
+        if (to != NONE) atomic_add(ATOMIC(c->iv_weight[to + k]), weight);
+    }
+}
+#define GPRS 7
+#define XMMS 10 // xmm6 to xmm15
+PASS(mem_flags, S_IVAR) { c->iv_mem[i] = c->iv_flag[i] != 0; }
+PASS(cand_flag, S_IVAR) {
+    uint n = c->iv_inst[i], obj = c->iv_obj[i];
+    bool piece = i - c->in_var[n] >= c->fn_dcls[c->in_fn[n]], can = piece ? c->iv_ty[i] != TY_NONE && !c->iv_mem[obj] : (c->dcl_var[row_var(c, n, i)] & V_REG) && c->iv_use[i] == i && !c->iv_frame[i];
+    c->iv_flag[i] = can && c->iv_weight[i] >= 3; // saving the register costs two instructions
+}
+// Where is a value needed? From its first use, or from storing it as an argument, to its last use. If code may run again, from its
+// declaration to the end of the function, of the block, or of the whole expression and the token after it.
+PASS(cand_lives, S_CAND) {
+    uint row = c->cd_row[i], n = c->iv_inst[row], f = c->in_fn[n], s = c->func_tok[f], e = c->match[s], base = c->in_item[n] - c->seq[s];
+    bool piece = row - c->in_var[n] >= c->fn_dcls[f], temp = false;
+    uint d = row_var(c, n, row), lo = s, hi = e;
+    if (piece) { Owner w = owner_of_piece(c, row); d = w.d; temp = w.temp; }
+    if (temp) {
+        lo = c->hi[d];
+        while (c->parent[d] != NONE) d = c->parent[d];
+        hi = c->hi[d] + 1;
+    } else if (c->dcl_kind[d] == D_VAR) {
+        uint b = c->enc[c->dcl_tok[d]];
+        if (c->kind[b] == '{') { lo = c->dcl_tok[d]; hi = c->match[b]; }
+        else if (c->kind[b] == '(' && c->kind[b - 1] == K_FOR) { lo = c->dcl_tok[d]; hi = c->st_end[b - 1]; }
+    }
+    c->cd_host[i] = c->in_host[n];
+    c->cd_lo[i] = base + c->seq[lo] - (lo == s && c->in_up[n] != NONE); // arguments are stored before the function starts
+    if (c->iv_last[row] != NONE && (temp || c->dcl_kind[d] == D_VAR)) c->cd_lo[i] = c->iv_first[row];
+    c->cd_hi[i] = c->iv_last[row] == NONE ? base + c->seq[hi] : max(c->cd_lo[i], c->iv_last[row]);
+    c->cd_state[i] = 0;
+}
+PASS(cand_range, S_CAND) {
+    uint n = COUNT(c->st, S_CAND), host = c->cd_host[i], a = 0, b = i;
+    while (a < b) { uint mid = (a + b) / 2; if (c->cd_host[mid] < host) a = mid + 1; else b = mid; }
+    c->cd_first[i] = a;
+    a = i; b = n;
+    while (a < b) { uint mid = (a + b) / 2; if (c->cd_host[mid] <= host) a = mid + 1; else b = mid; }
+    c->cd_end[i] = a;
+}
+// Registers go to the values used most, and values that are never needed at once may share one. Each waits until all others that
+// come first and overlap with it are decided, so the result does not depend on the order of the rows. cd_state has the round in
+// which it was decided, times 256, and 1 for memory or 2 plus the number of the register. Only the first values of a function
+// are considered, so that huge functions stay fast.
+#define MOST_CANDS 2048
+PASS(cand_round, S_CAND) {
+    if (c->cd_state[i]) return;
+    uint first = c->cd_first[i], end = min(c->cd_end[i], first + MOST_CANDS), row = c->cd_row[i], weight = c->iv_weight[row], lo = c->cd_lo[i], hi = c->cd_hi[i], used = 0;
+    bool x = is_float(c->iv_ty[row]), waits = false;
+    uint all = x ? XMMS : GPRS - min(c->hs_slots[c->cd_host[i]], (uint)GPRS), full = (1u << all) - 1;
+    for (uint j = first; j < end && used != full; j++) {
+        if (c->cd_lo[j] > hi || c->cd_hi[j] < lo || j == i) continue;
+        uint other = c->cd_row[j], w = c->iv_weight[other], state = c->cd_state[j];
+        if (w < weight || (w == weight && j > i) || is_float(c->iv_ty[other]) != x) continue;
+        if (!state || state >> 8 >= arg) waits = true;
+        else if ((state & 255) > 1) used |= 1u << ((state & 255) - 2);
+    }
+    if (i >= end || used == full) c->cd_state[i] = arg << 8 | 1;
+    else if (!waits) c->cd_state[i] = arg << 8 | (2 + popcount(~used & (used + 1) ? (~used & (used + 1)) - 1 : 0));
+}
+PASS(cand_done, S_CAND) {
+    uint state = c->cd_state[i] & 255, row = c->cd_row[i], f = c->cd_host[i];
+    if (state < 2) return;
+    bool x = is_float(c->iv_ty[row]);
+    c->iv_reg[row] = x ? XMM + 4 + state : slot_reg[8 - state];
+    atomic_max(x ? ATOMIC(c->fn_xmms[f]) : ATOMIC(c->fn_gprs[f]), state - 1);
 }
 
 // arg 0 measures each row's code into it_len; arg 1 writes it.

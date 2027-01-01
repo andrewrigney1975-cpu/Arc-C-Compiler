@@ -1,6 +1,6 @@
 # Every pipeline table: slot (what one row describes), element type, names.
 # build.rs turns this into `struct Ctx` for kernels and TABLES for the host.
-slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2 TU LEX DIR TREE3 EVT MAC RNG ASM SEG POOL INC REQ WSTK ROUND XROUND LATE ELEM DUP REF SITE INST IVAR ITEM
+slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2 TU LEX DIR TREE3 EVT MAC RNG ASM SEG POOL INC REQ WSTK ROUND XROUND LATE ELEM DUP REF SITE INST IVAR ITEM CAND
 
 LINK   uint   link
 FILE   uint   raw_off name_off name_len file_off file_dir inc_first inc_count
@@ -51,7 +51,7 @@ TOK    uint   t0 t1 t2 t3
 TOK    uint   depth match enc fn up aux aux2 st_end end_in
 TOK    uchar  bk stmt lab isdecl pk
 BRK    uint   br_tok br_key
-FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_labels fn_dcl fn_vars fn_params fn_first fn_named
+FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_labels fn_dcl fn_vars fn_dcls fn_dpc fn_params fn_first fn_named fn_goto
 # Inlining: whether calls of the function are, what each instance of it adds to INST, ITEM and IVAR, and where its own instance starts
 FUNC   uint   fn_state fn_wait fn_need fn_insts fn_items fn_allvars add_insts add_items add_vars fn_inst fn_item fn_var
 # What the function needs together with everything inlined in it
@@ -90,6 +90,10 @@ REC    uchar  rec_done
 # Declarations whose type contains a typeof or auto: its record, the record that refers to it, and the levels around it
 LATE   uint   late_dcl late_rec late_at late_levels
 # Uses of functions and static variables, by what uses them. dcl_live is the round that reached a definition, or NONE
+# Pieces of structs: the first member and their number, by the '{' of the type, and how many pieces come before each
+TOK    uint   sp_first tok_pc
+TOK    uchar  sp_n
+DCL    uint   dcl_pc
 DCL    uint   dcl_live dcl_var dcl_weight dcl_fun
 REF    uint   ref_tok ref_from ref_to
 # Code generation
@@ -102,11 +106,16 @@ TOK    uint   pl_dcl pl_off eff nest
 # Calls that may be inlined, by their '('
 SITE   uint   si_tok
 # A copy of a function's code: its own, or one inlined at in_call of instance in_up. in_host is the FUNC row whose frame it uses
-INST   uint   in_host in_fn in_up in_call in_item in_var in_slot in_frame in_nest in_gprs in_xmms in_result
+INST   uint   in_host in_fn in_up in_call in_item in_var in_slot in_frame in_nest in_result in_obj
 INST   uchar  in_hidden
-# The variables of each instance. iv_use is the row of the one that it really is; iv_frame marks struct parameters at a known place
-IVAR   uint   iv_inst iv_use iv_loc iv_off iv_weight iv_rank
-IVAR   uchar  iv_reg iv_frame
+# The variables of each instance, then the pieces of its structs. iv_use is the row of the one that it really is; iv_frame marks
+# parameters at a known place in memory. iv_obj is the first piece of a struct variable, for a piece of its own struct
+IVAR   uint   iv_inst iv_use iv_loc iv_off iv_weight iv_ty iv_obj iv_owner iv_self iv_flag
+# The loops around its first value, and the first and last row of ITEM that use it; the last is NONE if its whole block may
+IVAR   uint   iv_nest iv_first iv_last
+IVAR   uchar  iv_reg iv_frame iv_mem
+# Rows of IVAR that want a register, and the rows of ITEM between which they need it
+CAND   uint   cd_row cd_host cd_lo cd_hi cd_first cd_end cd_state
 # The tokens of each instance, in the order of the code
 ITEM   uint   it_tok it_inst it_len off self_len exit_len
 OUT    uchar  out

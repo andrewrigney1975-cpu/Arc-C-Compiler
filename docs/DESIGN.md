@@ -456,9 +456,20 @@ the variable it initialises or is assigned to, if no argument mentions that vari
 may overwrite these registers, so the others stay in their slots as raw bits, and functions have no more registers to save.
 
 **Variables in registers.** Numbers and pointers whose address is never taken, and which are not `volatile`, may live in a register, as may the addresses of
-structs passed by address. Each use counts 8 times as much for every loop around it. Slots take the preserved integer registers from the first on, and
-variables get what is left from the last on, plus `xmm6` to `xmm15`. Each keeps its register for the whole function or inlined call, so there is no analysis
-of lifetimes. Folding is decided before this, and does not depend on it.
+structs passed by address. Slots take the preserved integer registers from the first on, and variables get what is left from the last on, plus `xmm6` to `xmm15`.
+
+- *Lifetimes.* `ITEM` lists the code in order, so a lifetime is a range of its rows: from the first use to the last one. If code may run again in between,
+  because a use is inside more loops than the first value, or the function has a `goto`, the range goes to the end of the block instead (`touch`).
+- *Sharing.* Values whose ranges do not overlap can share a register, also across inlined calls. Each use counts 8 times as much for every loop around it. In
+  rounds, a value takes the first free register once all that count more and overlap with it are decided (`cand_round`). The result is the same as
+  taking them one by one in that order. Only the first 2,048 values of a function are considered.
+
+**Structs in pieces.** Local and temporary structs that are passed by address, and have up to 8 rows of plain members, get a row for each member after the variables
+of their instance. A member is then used like any other variable, and copies go member by member. If anything needs the address of the whole struct, such
+as a call that is not inlined, `row_uses` marks it, and all of it stays in memory. Its place in the frame is the same either way.
+
+**Conditions.** `&&`, `||` and `!` that only decide where an `if`, a loop or `?:` goes make no value. Each operand jumps straight to where the whole condition
+leads if it decides that (`condition_exit`). `sqrt` is a single instruction, since `math_errhandling` says that it does not set `errno`.
 
 **Inlining.** Code is not generated from tokens directly but from `ITEM`, which has a row for each token of each *instance*: a copy of a function's code, either
 its own or one inlined at a call. Everything up to then depends only on the token, and everything that differs between copies (labels, the frame, registers) is
@@ -558,6 +569,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M13.3 | Floating-point temporaries in `xmm` registers | |
 | M13.4 | Local variables in registers | |
 | M13.5 | Small functions inlined | |
+| M13.6 | Members of small structs in registers; registers shared by lifetime; conditions without values | |
 
 M0 to M12 are done:
 

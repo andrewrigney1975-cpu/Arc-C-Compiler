@@ -337,7 +337,7 @@ impl Input {
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
             (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64), (REF, tokens / 16 + 64), (SITE, tokens / 16 + 64),
-            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens + 32768), (ITEM, tokens + tokens / 2 + 32768),
+            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens + 32768), (ITEM, tokens + tokens / 2 + 32768), (CAND, tokens / 2 + 4096),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -731,6 +731,8 @@ const LIVE_ROUNDS: u32 = 64;
 
 /// How deep inlined calls can be inside each other. Must match kernels/gen.cl.
 const INLINE_ROUNDS: u32 = 6;
+/// Variables that still wait for others after this many rounds get no register.
+const COLOUR_ROUNDS: u32 = 32;
 
 /// Decides which calls are inlined, lists the code of every function with those in place, and gives variables registers.
 fn inline(p: &mut Pipe) -> Result<()> {
@@ -756,8 +758,14 @@ fn inline(p: &mut Pipe) -> Result<()> {
     p.pass(INST, "results", 0)?;
     p.pass(IVAR, "var_spots", 0)?;
     p.pass(IVAR, "var_weights", 0)?;
-    p.pass(IVAR, "var_ranks", 0)?;
-    p.pass(IVAR, "var_registers", 0)
+    p.pass(ITEM, "row_uses", 0)?;
+    p.pass(IVAR, "mem_flags", 0)?;
+    p.pass(IVAR, "cand_flag", 0)?;
+    p.compact(IVAR, CAND, "iv_self", "iv_flag", "cd_row")?;
+    p.pass(CAND, "cand_lives", 0)?;
+    p.pass(CAND, "cand_range", 0)?;
+    for round in 1..=COLOUR_ROUNDS { p.pass(CAND, "cand_round", round)?; }
+    p.pass(CAND, "cand_done", 0)
 }
 
 fn generate(p: &mut Pipe) -> Result<()> {
@@ -787,10 +795,16 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "var_class", 0)?;
     p.pass(TOK, "places", 0)?;
     p.pass(TOK, "call_facts", 0)?;
-    p.pass(DCL, "local_size", 0)?;
-    p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
     p.pass(TOK, "temps", 0)?;
     p.scan(TOK, TEMPS, "t0", "tmp_off")?;
+    p.pass(TOK, "piece_types", 0)?;
+    p.pass(DCL, "var_piece_count", 0)?;
+    p.scan(DCL, TMP, "t_bss", "dcl_pc")?;
+    p.one("piece_total", "ctx 0")?;
+    p.pass(TOK, "temp_piece_count", 0)?;
+    p.scan(TOK, TMP, "t0", "tok_pc")?;
+    p.pass(DCL, "local_size", 0)?;
+    p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
     p.pass(FUNC, "frames", 0)?;
     p.pass(TOK, "named_results", 0)?;
     p.pass(FUNC, "param_offsets", 0)?;

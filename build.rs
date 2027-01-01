@@ -79,10 +79,10 @@ fn import_tables(text: &str) -> String {
     let (chars, at, _) = table(&names.iter().map(|x| x.0).collect::<Vec<_>>());
     let (dll_chars, dll_at, dll_len) = table(&dlls);
     let owner: Vec<_> = names.iter().map(|x| x.1.to_string()).collect();
-    format!("#define IMPORT_COUNT {}\n#define DLL_COUNT {}\n#define DLL_NAMES_SIZE {}\n#define IMPORT_EXIT {}\n#define IMPORT_GETMAINARGS {}\n\
+    format!("#define IMPORT_COUNT {}\n#define DLL_COUNT {}\n#define DLL_NAMES_SIZE {}\n#define IMPORT_EXIT {}\n#define IMPORT_GETMAINARGS {}\n#define IMPORT_SQRT {}\n\
         constant char import_names[] = \"{chars}\";\nconstant ushort import_at[] = {{{at}}};\nconstant uchar import_dll[] = {{{}}};\n\
         constant char dll_names[] = \"{dll_chars}\";\nconstant ushort dll_at[] = {{{dll_at}}};\n",
-        names.len(), dlls.len(), dll_len + dlls.len(), index("exit"), index("__getmainargs"), owner.join(","))
+        names.len(), dlls.len(), dll_len + dlls.len(), index("exit"), index("__getmainargs"), index("sqrt"), owner.join(","))
 }
 
 fn main() {

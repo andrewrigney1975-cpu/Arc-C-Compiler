@@ -63,6 +63,7 @@ enum {
 #define L_DATA 10
 #define L_BSS 11
 #define L_END 12
+#define L_PIECES 1  // pieces of all variables
 #define L_LEX 13    // tokens that came from files
 #define L_STD 14    // which C: STD_...
 

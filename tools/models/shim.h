@@ -37,6 +37,7 @@ static inline uint swap_if32(volatile uint *p, uint old, uint new_) { uint v = *
 #define atom_min(p, v) (*(p) = min(*(p), v))
 #define atomic_min atom_min
 #define atomic_or(p, v) (*(p) |= (v))
+#define popcount(x) ((uint)__builtin_popcount(x))
 #ifdef MODULE_TABLE // one of several files that run together; see compile.c
 extern uint current;
 #else
