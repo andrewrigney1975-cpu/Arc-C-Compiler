@@ -259,12 +259,13 @@ static uint paren_kind(constant Ctx *c, uint t, uint phase) {
     uint q = t ? c->kind[t - 1] : 0, first = t + 1, k = c->kind[first];
     if (q == K_IF || q == K_WHILE || q == K_FOR || q == K_SWITCH || q == K_STATIC_ASSERT) return P_CTRL;
     if (q == K_GENERIC) return P_GENERIC;
+    if (q == K_BITINT) return P_CTRL;
     if (q == K_TYPEOF || q == K_TYPEOF_UNQUAL) return names_type(c, first, phase) ? P_TYPE : P_CTRL;
     if (k == ')') return P_NONE; // a call or an empty parameter list
     if (q == ')' && c->match[t - 1] != NONE) {
         // `(*f)(int)` has parameters, `(int)(char)x` is two casts.
         uint m = c->match[t - 1], b = m ? c->kind[m - 1] : 0;
-        if (names_type(c, m + 1, phase) || b == K_IF || b == K_WHILE || b == K_FOR || b == K_SWITCH || b == K_TYPEOF || b == K_TYPEOF_UNQUAL) q = 0;
+        if (names_type(c, m + 1, phase) || b == K_IF || b == K_WHILE || b == K_FOR || b == K_SWITCH || b == K_TYPEOF || b == K_TYPEOF_UNQUAL || b == K_BITINT) q = 0;
         if (c->enc[t] == NONE && q == ')') return P_PARAMS;
     }
     bool type = names_type(c, first, phase) || is_storage(k);
@@ -351,7 +352,7 @@ static uint type_bit(uint k) {
 // Reads declaration specifiers, then marks where each declarator starts.
 PASS(ds_walk, S_DS) {
     uint s = c->ds_tok[i], t = s, flags = 0, seen = 0, longs = 0, base = NONE;
-    uint ctx, word = NONE; // the `auto`
+    uint ctx, word = NONE, bits = NONE; // the `auto`, and the '(' of _BitInt
     decl_start(c, s, arg, &ctx);
     c->t2x[s] = i;
     c->ds_ref[i] = NONE;
@@ -366,7 +367,7 @@ PASS(ds_walk, S_DS) {
             t = close;
             continue;
         }
-        if ((k == K_TYPEOF || k == K_TYPEOF_UNQUAL) && base == NONE && !seen && !longs) {
+        if (base == NONE && !longs && (k == K_BITINT ? !seen || seen == 64 || seen == 128 : (k == K_TYPEOF || k == K_TYPEOF_UNQUAL) && !seen)) {
             if (c->kind[t + 1] != '(') { fail(c, t + 1, E_LPAREN); return; }
             c->isdecl[t++] = 1;
             uint close = c->match[t];
@@ -374,6 +375,7 @@ PASS(ds_walk, S_DS) {
             if (c->pk[t] == P_TYPE) c->isdecl[t] = c->isdecl[close] = 1;
             base = TY_REC + t; // stands for the type until `resolve` knows it
             c->ty_kind[t] = R_TYPEOF;
+            if (k == K_BITINT) bits = t;
             t = close;
             continue;
         }
@@ -428,12 +430,13 @@ PASS(ds_walk, S_DS) {
             c->ty_kind[t] = R_ALIAS;
         } else break;
         if (bit) {
-            if ((seen & bit) || base != NONE) { fail(c, t, E_UNEXPECTED); return; }
+            if ((seen & bit) || (base != NONE && !(bits != NONE && !seen && (bit == 64 || bit == 128)))) { fail(c, t, E_UNEXPECTED); return; }
             seen |= bit;
         }
         c->isdecl[t] = 1;
     }
     if (seen == (2 | 64)) flags |= DF_SCHAR;
+    if (bits != NONE) c->ty_child[bits] = seen == 128; // `resolve` works out the width
     if (base == NONE && !seen && !longs && word != NONE && c->link[L_STD] == STD_C23 && !(ctx & (DF_PARAM | DF_ABSTRACT | DF_MEMBER))) {
         base = TY_REC + word;
         c->ty_kind[word] = R_TYPEOF;

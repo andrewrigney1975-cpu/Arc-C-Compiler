@@ -9,7 +9,7 @@ static void type_context(constant Ctx *c, uint root) {
         if (!is_num(c, root) || !is_int(c->ty[root])) fail(c, c->lo[root], E_NOT_CONST);
         return;
     }
-    if (c->lo[root] > 1 && (c->kind[c->lo[root] - 2] == K_TYPEOF || c->kind[c->lo[root] - 2] == K_TYPEOF_UNQUAL)) {
+    if (c->lo[root] > 1 && (c->kind[c->lo[root] - 2] == K_TYPEOF || c->kind[c->lo[root] - 2] == K_TYPEOF_UNQUAL || c->kind[c->lo[root] - 2] == K_BITINT)) {
         for (uint i = c->lo[root]; i <= c->hi[root]; i++) c->use[i] = NONE; // it is not evaluated, so its names need no definition
         return;
     }

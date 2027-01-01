@@ -88,6 +88,7 @@ static bool chars_next(constant Ctx *c, Chars *s, uint *ch) {
 
 // Wraps a 64-bit value to an integer type, keeping it sign- or zero-extended.
 static ulong wrap(ulong v, uint t) {
+    if (is_bitint(t)) { uint by = 64 - width_of(t); return t & 1 ? v << by >> by : (ulong)((long)(v << by) >> by); }
     switch (t) {
         case TY_BOOL: return v != 0;
         case TY_CHAR: return (ulong)(long)(char)v;

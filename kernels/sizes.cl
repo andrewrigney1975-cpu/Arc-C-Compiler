@@ -126,7 +126,7 @@ static uint layout(constant Ctx *c, Work *w, Layout *s, uint t) {
         if (c->kind[end] == ':') {
             long bits;
             if (int_constant(c, w, init_end(c, end + 1), E_NOT_CONST, &bits) == NEED) return NEED;
-            if (!is_int(ty) || bits < 0 || bits > sz * 8 || (bits == 0 && c->dcl_name[d] != NONE)) { fail(c, at, E_SIZE); bits = 1; }
+            if (!is_int(ty) || bits < 0 || bits > (is_bitint(ty) ? width_of(ty) : sz * 8) || (bits == 0 && c->dcl_name[d] != NONE)) { fail(c, at, E_SIZE); bits = 1; }
             if (bits == 0) { // ends a unit and aligns what follows; without an open unit it does nothing
                 if (!s->unit) continue;
                 s->unit = 0;
@@ -180,7 +180,7 @@ static uint enumerate(constant Ctx *c, Work *w, uint *p, ulong *next) {
             *next = v;
         }
         if (is_late(c, c->dcl_type[d])) return WAIT;
-        if (!is_int(c->dcl_type[d])) { fail(c, c->enc[*p], E_TYPE); return DONE; }
+        if (!is_int(c->dcl_type[d]) || is_bitint(c->dcl_type[d])) { fail(c, c->enc[*p], E_TYPE); return DONE; }
         if (*next != wrap(*next, c->dcl_type[d])) fail(c, *p, E_INEXACT);
         c->dcl_off[d] = (uint)*next;
         c->dcl_bits[d] = (uint)(*next >> 32);
@@ -213,7 +213,13 @@ static uint named_constant(constant Ctx *c, Work *w, uint t) {
 // The type that a typeof's '(', or an `auto`, stands for.
 static uint type_of(constant Ctx *c, Work *w, uint t) {
     uint ty = TY_INT, q = 0, root;
-    if (c->kind[t] == '(' && c->pk[t] == P_TYPE) {
+    if (t && c->kind[t - 1] == K_BITINT && c->kind[t] == '(') {
+        long n;
+        uint u = c->ty_child[t];
+        if (int_constant(c, w, c->match[t], E_NOT_CONST, &n) == NEED) return NEED;
+        if (n < 2 - (long)u || n > 64) { fail(c, t + 1, E_BITINT); n = 64; }
+        ty = TY_BITINT + 2 * ((uint)n - 1) + u;
+    } else if (c->kind[t] == '(' && c->pk[t] == P_TYPE) {
         uint d = literal_dcl(c, t);
         if (is_late(c, c->dcl_type[d])) return WAIT;
         ty = c->dcl_type[d];
@@ -231,7 +237,7 @@ static uint type_of(constant Ctx *c, Work *w, uint t) {
             if (is_auto ? ty == TY_VOID : bits_of(c, root) != 0) { fail(c, c->lo[root], E_OPERANDS); ty = TY_INT; }
         }
     }
-    if (c->kind[t - 1] == K_TYPEOF_UNQUAL) q &= ~Q_CV;
+    if (t && c->kind[t - 1] == K_TYPEOF_UNQUAL) q &= ~Q_CV;
     c->ty_child[t] = ty;
     c->qual[t] = q;
     c->ty_n[t] = 1;

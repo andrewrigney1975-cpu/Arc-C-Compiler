@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2027-01-01. Milestones 0 to 8 are done.
+Status: draft 2, 2027-01-01. Milestones 0 to 11 are done.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -389,10 +389,6 @@ and `signed char` for each level of a type, up to 10 levels. `restrict` is ignor
 `case` can use it. It is still a variable with an address. Arrays and structs only have their values checked; their elements are not constants, as in C23.
 An enum's chosen type replaces `int` everywhere. An enum without one is always `int`, even if a value does not fit. Assigning to a `const` object is an error.
 
-**Initialisers.** One work-item walks each initialiser, at about 2 us per element. Flat lists of numbers or pointers, with neither inner braces nor
-designators, are instead placed in parallel, by numbering their commas with a scan: a table of a million bytes takes 12 ms of GPU time in all, where one of
-64,000 took 310 ms before **[tested]**. A very large table of structs, or with designators, still makes one pass long.
-
 **`typeof` and `auto`.** Each is a placeholder type and a row of the table of sizes and constants. Once its expression is typed, a pass over the
 declarations that use it puts the real type in place, so nothing after the rounds sees a placeholder. C23 gets 64 rounds instead of 24, because each
 `auto` may depend on the one before it; a longer chain is reported as too complex. An `auto` declares one plain name: `auto a = 1, b = 2;` and `auto *p`
@@ -401,8 +397,16 @@ are errors, though Clang allows them. So is declaring a function with `typeof(f)
 **Structs.** Layout follows Clang's rules for Windows, including bit-fields and `#pragma pack`, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
+**`_BitInt(N)`.** The types are basic types numbered from 128, two for each width up to 64. Registers and memory always hold the value extended
+to the whole register part or object, so loads, comparisons, divisions and right shifts are those of ordinary integers, and only operations that can
+leave the N bits are followed by a pair of shifts. Loads extend again, as another member of a union may have written the padding. 200 random programs
+match Clang **[tested]**. `BITINT_MAXWIDTH` is 64, the least that C23 allows.
+
 **Initialisers.** One work-item walks each initialiser, including omitted braces and designators, and gives every value an
-offset and a type. This runs after all expressions are typed, and conversions to the target type follow it. A very large table is therefore walked sequentially. Values may be numbers or addresses plus an offset.
+offset and a type. This runs after all expressions are typed, and conversions to the target type follow it. At about 2 us per element
+that is too slow for large tables, so flat lists of numbers or pointers, with neither inner braces nor designators, are placed in parallel instead, by
+numbering their commas with a scan: a table of a million bytes takes 12 ms of GPU time in all, where one of 64,000 took 310 ms before **[tested]**.
+A very large table of structs, or one with designators, is still walked sequentially in one pass. Values may be numbers or addresses plus an offset.
 
 ## 9. Code generation
 
@@ -494,7 +498,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M11.2 | `#embed` | Matches Clang |
 | M11.3 | `_BitInt` up to 64 bits | Random programs using it match Clang |
 
-M1 to M11.2 are done. M11.3 is planned:
+All of these are done:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
@@ -509,6 +513,7 @@ M1 to M11.2 are done. M11.3 is planned:
   - `aligned_alloc` fails for more than 16 bytes, because `free` could not release the result.
   - `#embed` is an `#include` of a file that the host makes up, with the bytes as numbers. The GPU sends everything after `#embed`, with macros
     expanded, and the host understands the parameters, including `clang::offset`. Names are looked up like those of headers, also with `-I`.
+  - `_BitInt` wider than 64 bits is not supported, which C23 permits.
   - Still missing: `%b` and `0b` in `scanf` and `strtol`, `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, `strfrom` functions' checks of their format, and in `<math.h>`
     the functions on multiples of pi, `fromfp`, `nextup`, `llogb`, `pown`, `rootn` and similar.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.

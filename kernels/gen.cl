@@ -82,10 +82,22 @@ static void put(Out *o, uint slot, uint reg) {
     else mem(o, 1, 0x89, reg, RBP, o->spill - 8 * (slot - 7));
 }
 
+inline void shift_imm(Out *o, uint how, uint reg, uint by) { if (by) { rr(o, 1, 0xc1, how, reg); b1(o, by); } }
+#define SHL 4
+#define SHR 5
+#define SAR 7
+// Cuts a register to the N bits of a _BitInt(N), and extends it again. Registers and memory always hold such values.
+static void cut(Out *o, uint reg, uint type) {
+    if (!is_bitint(type) || width_of(type) == 32 || width_of(type) == 64) return;
+    shift_imm(o, SHL, reg, 64 - width_of(type));
+    shift_imm(o, type & 1 ? SHR : SAR, reg, 64 - width_of(type));
+}
+
 static void load(Out *o, uint reg, uint base, uint disp, uint type) {
     uint size = IS_PTR(type) ? 8 : basic_size(type), u = is_unsigned(type);
     uint op = size == 1 ? (u ? 0x0fb6 : 0x0fbe) : size == 2 ? (u ? 0x0fb7 : 0x0fbf) : 0x8b;
     mem(o, size == 8, op, reg, base, disp);
+    if (spare_bits(type)) cut(o, reg, type); // another member of a union may have written it
 }
 static void store(Out *o, uint reg, uint base, uint disp, uint type) {
     uint size = IS_PTR(type) ? 8 : basic_size(type);
@@ -192,6 +204,7 @@ static bool needs_code(uint from, uint to) {
     if (is_float(from) && is_float(to)) return (from == TY_FLOAT) != (to == TY_FLOAT);
     if (is_float(from) || is_float(to)) return true;
     if (!is_arith(to) && !IS_PTR(to)) return false;
+    if (is_bitint(to)) return true;
     uint size = IS_PTR(to) ? 8 : basic_size(to), had = IS_PTR(from) ? 8 : basic_size(from);
     if (size == 4) return false;
     return size < 4 || had < 8;
@@ -245,9 +258,10 @@ static void convert_rax(Out *o, uint from, uint to) {
     if (is_float(to)) { int_to_float(o, from, to == TY_FLOAT); return; }
     if (is_float(from)) {
         float_to_int(o, from == TY_FLOAT, to);
-        if (basic_size(to) >= 4) return;
+        if (basic_size(to) >= 4 && !is_bitint(to)) return;
         from = TY_LLONG;
     }
+    if (is_bitint(to) && (basic_size(to) < 8 || is_wide(from))) { cut(o, RAX, to); return; }
     switch (IS_PTR(to) ? 8 : basic_size(to)) {
         case 1: b3(o, is_unsigned(to) ? 0xc0b60f : 0xc0be0f); break;
         case 2: b3(o, is_unsigned(to) ? 0xc0b70f : 0xc0bf0f); break;
@@ -255,6 +269,7 @@ static void convert_rax(Out *o, uint from, uint to) {
             if (is_unsigned(from)) b2(o, 0xc089); // mov eax, eax
             else b3(o, 0xc06348);                 // movsxd rax, eax
     }
+    cut(o, RAX, to);
 }
 
 static void binary_float(Out *o, uint op, bool single) {
@@ -312,10 +327,6 @@ static void scale_rcx(Out *o, uint size) {
     b4(o, size);
 }
 
-inline void shift_imm(Out *o, uint how, uint reg, uint by) { if (by) { rr(o, 1, 0xc1, how, reg); b1(o, by); } }
-#define SHL 4
-#define SHR 5
-#define SAR 7
 inline uint unsigned_of_size(uint n) { return n == 1 ? TY_UCHAR : n == 2 ? TY_USHORT : n == 4 ? TY_UINT : TY_ULLONG; }
 
 // Loads a scalar into rax, or part of one if `bits` describes a bit-field.
@@ -466,8 +477,8 @@ static void emit_node(Out *o, uint t) {
         case N_NEG:
             get(o, RAX, s);
             if (is_float(ty)) { if (ty == TY_FLOAT) bn(o, 0x1ff8ba0fUL, 4); else bn(o, 0x3ff8ba0f48UL, 5); break; } // btc: flip the sign
-            rr(o, is_wide(ty), 0xf7, 3, RAX); break;
-        case N_NOT: get(o, RAX, s); rr(o, is_wide(ty), 0xf7, 2, RAX); break;
+            rr(o, is_wide(ty), 0xf7, 3, RAX); cut(o, RAX, ty); break;
+        case N_NOT: get(o, RAX, s); rr(o, is_wide(ty), 0xf7, 2, RAX); cut(o, RAX, ty); break;
         case N_LNOT:
             get(o, RAX, s);
             test_rax(o, value_type(c, x));
@@ -504,6 +515,7 @@ static void emit_node(Out *o, uint t) {
                 scale_rcx(o, size_of(c, ty - PTR));
                 binary(o, k, ty);
             } else binary(o, k, c->conv[l] != TY_NONE ? c->conv[l] : a);
+            cut(o, RAX, ty);
             break;
         }
         case N_ASSIGN:
@@ -527,6 +539,7 @@ static void emit_node(Out *o, uint t) {
             get(o, RCX, s + 1);
             if (IS_PTR(ty)) scale_rcx(o, size_of(c, ty - PTR));
             binary(o, op, as);
+            cut(o, RAX, as);
             convert_rax(o, as, ty);
             store_part(o, R8, 0, ty, bits_of(c, l));
             break;
@@ -728,7 +741,7 @@ PASS(quiet_ranges, S_TOK) {
     else if (k == '[' && (c->isdecl[i] || c->role[i] == N_SEP)) { from = i; to = c->match[i]; }
     else if (k == '(' && (c->pk[i] == P_TYPE || c->pk[i] == P_PARAMS)) { from = i + (c->role[i] != N_NONE); to = c->match[i]; } // a cast's node is its '('
     else if (k == '{' && (c->bk[i] == B_STRUCT || c->bk[i] == B_ENUM)) { from = i; to = c->match[i]; }
-    else if (k == K_STATIC_ASSERT || k == K_ALIGNAS || k == K_TYPEOF || k == K_TYPEOF_UNQUAL) { from = i; to = c->match[i + 1]; }
+    else if (k == K_STATIC_ASSERT || k == K_ALIGNAS || k == K_TYPEOF || k == K_TYPEOF_UNQUAL || k == K_BITINT) { from = i; to = c->match[i + 1]; }
     else if (k == K_CASE) { from = i; to = c->up[i]; }
     else if (c->role[i] == N_GROUP && c->pk[i] == P_GENERIC) { // all but the chosen expression
         from = i + 1;

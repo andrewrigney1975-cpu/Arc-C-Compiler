@@ -45,7 +45,7 @@ enum {
     K_TYPEDEF = KW(28), K_UNION = KW(29), K_UNSIGNED = KW(30), K_VOID = KW(31), K_VOLATILE = KW(32),
     K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
     K_STATIC_ASSERT = KW(37), K_ALIGNAS = KW(38), K_ALIGNOF = KW(39), K_NORETURN = KW(40), K_GENERIC = KW(41), K_TRUE = KW(42), K_FALSE = KW(43),
-    K_CONSTEXPR = KW(45), K_TYPEOF = KW(46), K_TYPEOF_UNQUAL = KW(47), K_NULLPTR = KW(48),
+    K_CONSTEXPR = KW(45), K_TYPEOF = KW(46), K_TYPEOF_UNQUAL = KW(47), K_NULLPTR = KW(48), K_BITINT = KW(49),
     K_VA = KW(44), // the address of a function's first variable argument, for <stdarg.h>
 };
 
@@ -210,7 +210,7 @@ inline bool is_type_word(uint k) {
     switch (k) {
         case K_VOID: case K_CHAR: case K_SHORT: case K_INT: case K_LONG: case K_FLOAT: case K_DOUBLE:
         case K_SIGNED: case K_UNSIGNED: case K_BOOL: case K_COMPLEX: case K_IMAGINARY:
-        case K_STRUCT: case K_UNION: case K_ENUM: case K_TYPEOF: case K_TYPEOF_UNQUAL: return true;
+        case K_STRUCT: case K_UNION: case K_ENUM: case K_TYPEOF: case K_TYPEOF_UNQUAL: case K_BITINT: return true;
     }
     return false;
 }
@@ -225,7 +225,9 @@ inline bool is_decl_word(uint k) { return is_type_word(k) || is_qualifier(k) || 
 // basic type or TY_REC + the token that built the array, function, or struct.
 enum {
     TY_VOID, TY_BOOL, TY_CHAR, TY_UCHAR, TY_SHORT, TY_USHORT, TY_INT, TY_UINT, TY_LONG, TY_ULONG,
-    TY_LLONG, TY_ULLONG, TY_FLOAT, TY_DOUBLE, TY_LDOUBLE, TY_NONE, TY_REC = 32
+    TY_LLONG, TY_ULLONG, TY_FLOAT, TY_DOUBLE, TY_LDOUBLE, TY_NONE,
+    TY_BITINT = 128, // + 2 * (N - 1) + 1 if unsigned, for a _BitInt(N)
+    TY_REC = 256
 };
 #define PTR (1u << 28)
 #define TY_ID(t) ((t) & (PTR - 1))
@@ -233,15 +235,17 @@ enum {
 #define UNKNOWN 0xffffffff
 enum { R_NOTHING, R_ALIAS, R_TAG, R_ENUM, R_TYPEOF, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind; the first four vanish early, and R_TYPEOF in the rounds of `resolve`
 
-inline bool is_int(uint t) { return t >= TY_BOOL && t <= TY_ULLONG; }
+inline bool is_bitint(uint t) { return t >= TY_BITINT && t < TY_REC; }
+inline bool is_int(uint t) { return (t >= TY_BOOL && t <= TY_ULLONG) || is_bitint(t); }
 inline bool is_float(uint t) { return t >= TY_FLOAT && t <= TY_LDOUBLE; }
-inline bool is_arith(uint t) { return t >= TY_BOOL && t <= TY_LDOUBLE; }
+inline bool is_arith(uint t) { return (t >= TY_BOOL && t <= TY_LDOUBLE) || is_bitint(t); }
 inline bool is_scalar(uint t) { return is_arith(t) || IS_PTR(t); }
 inline bool is_unsigned(uint t) { return IS_PTR(t) || t == TY_BOOL || (is_int(t) && t >= TY_UCHAR && (t & 1)); }
 inline uint rec_kind(constant Ctx *c, uint t) { return t < PTR && t >= TY_REC ? c->ty_kind[t - TY_REC] : R_NOTHING; }
 inline bool is_struct(constant Ctx *c, uint t) { uint k = rec_kind(c, t); return k == R_STRUCT || k == R_UNION; }
 
 inline uint basic_size(uint t) {
+    if (is_bitint(t)) { uint n = (t - TY_BITINT) / 2; return n < 8 ? 1 : n < 16 ? 2 : n < 32 ? 4 : 8; }
     switch (t) {
         case TY_BOOL: case TY_CHAR: case TY_UCHAR: return 1;
         case TY_SHORT: case TY_USHORT: return 2;
@@ -250,6 +254,10 @@ inline uint basic_size(uint t) {
     }
     return 8;
 }
+
+inline uint width_of(uint t) { return is_bitint(t) ? (t - TY_BITINT) / 2 + 1 : 8 * basic_size(t); } // in bits
+// Bits to spare in the smallest register part or memory that holds a _BitInt. Values are always extended into them.
+inline uint spare_bits(uint t) { return is_bitint(t) ? 8 * basic_size(t) - width_of(t) : 0; }
 
 // The type narrow and wide string literals must match.
 inline uint plain_char(uint t) { return t == TY_UCHAR ? TY_CHAR : t; }
@@ -450,15 +458,17 @@ inline uint strip_groups(constant Ctx *c, uint t) {
     return t;
 }
 
-inline uint promote(uint t) { return is_int(t) && t < TY_INT ? TY_INT : t; }
+inline uint promote(uint t) { return is_int(t) && t < TY_INT ? TY_INT : t; } // a _BitInt stays as it is
+// Integer types by rank: by width, and a _BitInt is below the others of its width
+inline uint int_rank(uint t) { return 4 * width_of(t) + (is_bitint(t) ? 0 : t >= TY_LLONG ? 3 : t >= TY_LONG ? 2 : 1); }
 static uint common_type(uint a, uint b) {
     if (is_float(a) || is_float(b)) return max(is_float(a) ? a : 0, is_float(b) ? b : 0);
     a = promote(a);
     b = promote(b);
-    if ((a & 1) == (b & 1)) return max(a, b);
+    if ((a & 1) == (b & 1)) return int_rank(a) > int_rank(b) ? a : b;
     uint u = a & 1 ? a : b, s = a & 1 ? b : a;
-    if (u > s) return u;
-    return basic_size(s) > basic_size(u) ? s : s + 1;
+    if (int_rank(u) > int_rank(s)) return u;
+    return width_of(s) > width_of(u) ? s : s + 1;
 }
 
 // Bit-field of the member that node t names: start | width << 8, or 0.
@@ -477,7 +487,7 @@ static bool by_address(constant Ctx *c, uint ty) {
 // The type in which arithmetic reads a member of type ty. As in Clang and GCC, the
 // width of a bit-field decides, even for a declared type that is wider than int.
 inline uint field_type(uint ty, uint bits) {
-    return !bits || ty < TY_INT || bits >> 8 > 32 ? ty : bits >> 8 == 32 && (ty & 1) == (TY_UINT & 1) ? TY_UINT : TY_INT;
+    return !bits || ty < TY_INT || is_bitint(ty) || bits >> 8 > 32 ? ty : bits >> 8 == 32 && (ty & 1) == (TY_UINT & 1) ? TY_UINT : TY_INT;
 }
 
 // The type of node t once used as a value: arrays and functions become pointers.

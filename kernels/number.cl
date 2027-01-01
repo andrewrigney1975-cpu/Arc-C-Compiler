@@ -39,15 +39,22 @@ static ulong number(constant Ctx *c, uint t, uint *type, uint *err) {
         if (v > (ULONG_MAX - d) / base) big = true;
         v = v * base + d;
     }
-    bool u = false;
+    bool u = false, bits = false;
     uint l = 0;
     while (i < end) {
         if (!u && (s[i] | 32) == 'u') { u = true; i++; }
-        else if (!l && (s[i] | 32) == 'l') { l = i + 1 < end && s[i + 1] == s[i] ? 2 : 1; i += l; }
+        else if (!l && !bits && c->link[L_STD] == STD_C23 && i + 1 < end && ((s[i] == 'w' && s[i + 1] == 'b') || (s[i] == 'W' && s[i + 1] == 'B'))) { bits = true; i += 2; }
+        else if (!l && !bits && (s[i] | 32) == 'l') { l = i + 1 < end && s[i + 1] == s[i] ? 2 : 1; i += l; }
         else { *err = E_CONST; return 0; }
     }
     if (digits == 0) *err = E_CONST;
     else if (big) *err = E_RANGE;
+    if (bits) { // the narrowest _BitInt
+        uint n = max(64 - (uint)clz(v), 1u) + !u;
+        if (n > 64) { *err = E_RANGE; n = 64; }
+        *type = TY_BITINT + 2 * (n - 1) + u;
+        return v;
+    }
     // The first type in C99's list that can hold the value. long is 32 bits.
     uint ty = l == 2 ? TY_LLONG : l ? TY_LONG : TY_INT;
     if (u) ty++;

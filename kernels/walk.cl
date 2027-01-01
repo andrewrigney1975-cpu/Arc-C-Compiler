@@ -40,7 +40,10 @@ static bool number_value(constant Ctx *c, uint t, Value *out) {
     uint u = 0, l = 0;
     for (; i < end; i++) {
         uchar x = c->src[i] | 32;
-        if (x == 'u') u++; else if (x == 'l') l++; else return false;
+        if (x == 'u') u++;
+        else if (x == 'l') l++;
+        else if (x == 'w' && !l && c->link[L_STD] == STD_C23 && i + 1 < end && c->src[i + 1] == c->src[i] - 'w' + 'b') { l = 1; i++; }
+        else return false;
     }
     out->v = v;
     out->is_unsigned = u || v >> 63;

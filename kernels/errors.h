@@ -60,6 +60,7 @@
     X(E_GENERIC_TWICE, "two associations in _Generic match the type of '%'") \
     X(E_READ_ONLY, "'%' would change something that is const") \
     X(E_INEXACT, "the type of '%' cannot hold its value exactly") \
+    X(E_BITINT, "a _BitInt has 1 to 64 bits, or at least 2 if it is signed; at '%'") \
     X(E_ALIGN, "invalid alignment for '%'") \
     X(E_PRAGMA, "#pragma pack inside '%' is not supported yet")
 #define X(code, text) code,
