@@ -33,7 +33,8 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 [examples/cube.c](examples/cube.c) is a longer one: a spinning 3D cube drawn with text, which Clang compiles too.
 
-[examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows, reflections and refraction. Built with arccc and with Clang, it writes
+[examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows, reflections, refraction,
+depth of field and chromatic aberration. Built with arccc and with Clang, it writes
 exactly the same image:
 
 ![A pyramid of spheres, from matt at the bottom to a mirror at the top, and clearer towards the right](docs/spheres.png)
@@ -72,6 +73,18 @@ All measured on an Arc A770 16 GB. "Matches" means compared with Clang.
 
 GPU time leaves out starting up and copying data. Small files gain little: starting up takes most of the time, about
 0.1 s. arccc accepts up to 64 MiB of source and headers at once.
+
+`tools/metrics.py` compares compile time, size, and speed of the result for any program. For
+`examples/spheres.c`, at 640 x 360 pixels and 9 points per pixel:
+
+| Compiler | Compile | `.exe` | Machine code | Run |
+|---|---|---|---|---|
+| arccc | 144 ms | 53,760 bytes | 50,249 bytes | 62.7 s |
+| Clang `-O0` | 203 ms | 45,056 bytes | 29,272 bytes | 25.8 s |
+| Clang `-O2` | 301 ms | 34,304 bytes | 18,632 bytes | 5.0 s |
+
+Clang links to the DLLs of the C library here, as arccc does. arccc does not optimise, and includes unused functions
+of the headers, so its programs are larger and slower. Its strength is compiling large sources.
 
 ## Requirements
 

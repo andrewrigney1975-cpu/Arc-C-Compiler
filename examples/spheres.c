@@ -6,12 +6,15 @@
    spheres [-t] [WIDTH] [SAMPLES] [FILE.bmp]
      -t        draws in the terminal with 24-bit colour instead of writing a file
      WIDTH     in pixels, 1920 by default (100 with -t); the height is 9/16 of that
-     SAMPLES   squared is the number of rays per pixel; 2 by default
+     SAMPLES   squared is the number of points per pixel; 3 by default
 
    Red grows along x, blue along y, and green along z, which points up. So do reflection and
    highlights: the bottom layer is matt and the top sphere a mirror. Transparency grows along y,
    and light bends as it passes through, with the refractive index below. Each sphere is solved
-   from its equation, so there are no polygons. The program avoids library functions whose last
+   from its equation, so there are no polygons.
+
+   The camera has a lens focused on the top sphere. Red, green and blue are traced separately:
+   the lens focuses and magnifies them differently, and the spheres bend blue the most. The program avoids library functions whose last
    digit varies, so every correct compiler gives the same image. */
 #include <math.h>
 #include <stdio.h>
@@ -21,7 +24,12 @@
 
 #define LAYERS 4
 #define SPHERES (LAYERS * (LAYERS + 1) * (2 * LAYERS + 1) / 6)
-#define INDEX 1.667       /* of refraction */
+#define INDEX 1.667       /* of refraction, for green */
+#define DISPERSION 0.022 /* how much that differs for red and blue */
+#define APERTURE 0.27    /* the radius of the lens */
+#define FRINGE 0.0035    /* how much larger the lens shows blue than green, and green than red */
+#define DEFOCUS 0.012    /* how much further away it focuses red than green, and green than blue */
+#define MOST_SAMPLES 32
 #define BOUNCES 10
 #define FAINT 0.01       /* light that adds less than this is not followed */
 #define SHADOW_RAYS 12   /* for each light, where its shadow is soft */
@@ -38,6 +46,8 @@ static Light lights[2] = {
     {{12.5,  4.0, 10.0}, {0, 0, 1.5}, {140, 245, 268}, {0, 0, 0}, {0, 0, 0}, 1.1, 0.940, 0.850}, /* cyan */
 };
 static Vec disc[SHADOW_RAYS]; /* points spread evenly over a disc of radius 1, in x and y */
+static Vec lens[MOST_SAMPLES * MOST_SAMPLES]; /* the same for the lens */
+static double refraction;     /* the index for the colour being traced */
 static Vec middle;            /* a ball around all spheres, to skip most of the work */
 static double reach;
 
@@ -62,11 +72,31 @@ static double power(double x, int n) {
     return r;
 }
 
-static void build(void) {
+/* Spreads points evenly over a disc, each turned by the golden angle from the one before. */
+static void spread(Vec *points, int count) {
+    const double turn_x = -0.73736887807831963, turn_y = 0.67549029426152364;
+    double x = 1, y = 0;
+    int i;
+    for (i = 0; i < count; i++) {
+        double r = sqrt((i + 0.5) / count), t = x * turn_x - y * turn_y;
+        points[i] = vec(r * x, r * y, 0);
+        y = x * turn_y + y * turn_x;
+        x = t;
+    }
+}
+
+/* A random turn: *x and *y become its cosine and sine, times size. */
+static void turn(double size, double *x, double *y) {
+    double r;
+    do { *x = 2 * chance() - 1; *y = 2 * chance() - 1; r = *x * *x + *y * *y; } while (r > 1 || r < 0.01);
+    r = size / sqrt(r);
+    *x *= r;
+    *y *= r;
+}
+
+static void build(int points) {
     /* Each layer rests in the gaps of the one below. The radius is 1. */
     const double rise = sqrt(2.0), half = LAYERS - 1;
-    const double turn_x = -0.73736887807831963, turn_y = 0.67549029426152364; /* the golden angle */
-    double x = 1, y = 0;
     int layer, i, j, n = 0;
     for (layer = 0; layer < LAYERS; layer++) for (i = 0; i < LAYERS - layer; i++) for (j = 0; j < LAYERS - layer; j++) {
         Sphere *s = &spheres[n++];
@@ -86,12 +116,8 @@ static void build(void) {
         double r = sqrt(dot(d, d)) + 1.001;
         if (r > reach) reach = r;
     }
-    for (i = 0; i < SHADOW_RAYS; i++) {
-        double r = sqrt((i + 0.5) / SHADOW_RAYS), t = x * turn_x - y * turn_y;
-        disc[i] = vec(r * x, r * y, 0);
-        y = x * turn_y + y * turn_x;
-        x = t;
-    }
+    spread(disc, SHADOW_RAYS);
+    spread(lens, points);
     for (i = 0; i < 2; i++) {
         Vec d = unit(sub(lights[i].aim, lights[i].at));
         lights[i].across = unit(cross(d, vec(0, 0, 1)));
@@ -153,9 +179,7 @@ static void shade(Vec p, Vec n, Vec dir, int gloss, Vec *diffuse, Vec *highlight
         cone = cone >= l->inner ? 1 : (cone - l->outer) / (l->inner - l->outer);
         cone = cone * cone * (3 - 2 * cone); /* a soft edge */
         /* A random turn of the disc for every point turns bands in the shadow into fine noise. */
-        do { x = 2 * chance() - 1; y = 2 * chance() - 1; r = x * x + y * y; } while (r > 1 || r < 0.01);
-        r = l->size / sqrt(r);
-        x *= r; y *= r;
+        turn(l->size, &x, &y);
         for (j = 0; j < SHADOW_RAYS; j++) {
             const Vec *at = &disc[j * 5 % SHADOW_RAYS]; /* so that the first few are spread out too */
             double a = at->x * x - at->y * y, b = at->x * y + at->y * x, far;
@@ -205,7 +229,7 @@ static Vec trace(Vec from, Vec dir, int inside, Vec weight, int bounce) {
         t = 2 * dot(sub(s->centre, from), dir);
         n = unit(sub(s->centre, add(from, scale(dir, t)))); /* points inwards */
         p = sub(s->centre, n);
-        glass = split(dir, n, INDEX, &bent);
+        glass = split(dir, n, refraction, &bent);
         part = scale(s->tint, 1 - glass);
         total = times(part, trace(p, bent, -1, times(weight, part), bounce + 1));
         mirrored = sub(dir, scale(n, 2 * dot(n, dir)));
@@ -233,7 +257,7 @@ static Vec trace(Vec from, Vec dir, int inside, Vec weight, int bounce) {
     total = add(scale(diffuse, (1 - s->reflect) * (1 - s->clear)), scale(highlight, s->shine));
     /* What is not reflected like a mirror is matt or clear, and clear surfaces reflect a little too. */
     glass = (1 - s->reflect) * s->clear;
-    reflected = split(dir, n, 1 / INDEX, &bent);
+    reflected = split(dir, n, 1 / refraction, &bent);
     part = scale(s->tint, glass * (1 - reflected));
     reflected = s->reflect + glass * reflected;
     total = add(total, times(part, trace(p, bent, i, times(weight, part), bounce + 1)));
@@ -289,9 +313,10 @@ static void show(const unsigned char *p, int width, int height) {
 int main(int argc, char **argv) {
     const Vec eye = vec(13.2, -8.2, 6.6), target = vec(0, 0, 2.35);
     const char *name = "spheres.bmp";
-    int text = 0, width = 0, samples = 2, height, x, y, i, j, k, numbers = 0, bad = 0;
+    int text = 0, width = 0, samples = 3, height, x, y, i, j, k, c, numbers = 0, bad = 0;
     unsigned char *pixels;
     Vec ahead, right, up;
+    double focus;
     clock_t start = clock();
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) text = 1;
@@ -299,26 +324,38 @@ int main(int argc, char **argv) {
         else name = argv[i];
     }
     if (!width) width = text ? 100 : 1920;
-    if (width < 8 || width > 8000 || samples < 1 || samples > 32) { fprintf(stderr, "usage: spheres [-t] [WIDTH] [SAMPLES] [FILE.bmp]\n"); return 2; }
+    if (width < 8 || width > 8000 || samples < 1 || samples > MOST_SAMPLES) { fprintf(stderr, "usage: spheres [-t] [WIDTH] [SAMPLES] [FILE.bmp]\n"); return 2; }
     height = width * 9 / 16;
     pixels = malloc((size_t)width * height * 3);
     if (!pixels) { fprintf(stderr, "out of memory\n"); return 1; }
-    build();
+    build(samples * samples);
     ahead = unit(sub(target, eye));
     right = unit(cross(ahead, vec(0, 0, 1)));
     up = cross(right, ahead);
+    focus = dot(sub(spheres[SPHERES - 1].centre, eye), ahead); /* the top sphere is the last one */
     for (y = 0; y < height; y++) {
         for (x = 0; x < width; x++) {
-            Vec sum = vec(0, 0, 0);
+            double sum[3] = {0, 0, 0}, lens_x, lens_y;
             unsigned char *p = pixels + 3 * ((size_t)y * width + x);
+            turn(APERTURE, &lens_x, &lens_y);
             for (j = 0; j < samples; j++) for (k = 0; k < samples; k++) {
-                double u = (x + (k + chance()) / samples - width / 2.0) / width, v = (height / 2.0 - y - (j + chance()) / samples) / width;
-                sum = add(sum, trace(eye, unit(add(ahead, scale(add(scale(right, u), scale(up, v)), 1.06))), -1, vec(1, 1, 1), 0));
+                const Vec *at = &lens[(j * samples + k) * 7 % (samples * samples)];
+                double u = (x + (k + chance()) / samples - width / 2.0) / width * 1.06, v = (height / 2.0 - y - (j + chance()) / samples) / width * 1.06;
+                double a = at->x * lens_x - at->y * lens_y, b = at->x * lens_y + at->y * lens_x;
+                Vec offset = add(scale(right, a), scale(up, b));
+                unsigned long long same = seed;
+                for (c = 0; c < 3; c++) { /* red, green, blue */
+                    double shift = 1 - (c - 1) * FRINGE;
+                    Vec sharp = scale(add(ahead, add(scale(right, u * shift), scale(up, v * shift))), focus * (1 - (c - 1) * DEFOCUS)), light;
+                    seed = same; /* so that the noise has no colour */
+                    refraction = INDEX + (c - 1) * DISPERSION;
+                    light = trace(add(eye, offset), unit(sub(sharp, offset)), -1, vec(c == 0, c == 1, c == 2), 0);
+                    sum[c] += c == 0 ? light.x : c == 1 ? light.y : light.z;
+                }
             }
-            sum = scale(sum, 1.0 / (samples * samples));
-            p[0] = (unsigned char)level(sum.z);
-            p[1] = (unsigned char)level(sum.y);
-            p[2] = (unsigned char)level(sum.x);
+            p[0] = (unsigned char)level(sum[2] / (samples * samples));
+            p[1] = (unsigned char)level(sum[1] / (samples * samples));
+            p[2] = (unsigned char)level(sum[0] / (samples * samples));
         }
         if (!text && y % 8 == 0) { fprintf(stderr, "\r%d%%", 100 * y / height); fflush(stderr); }
     }
