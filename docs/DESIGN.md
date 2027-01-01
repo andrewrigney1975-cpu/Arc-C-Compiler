@@ -448,6 +448,10 @@ their slot number, so slots need no second count. A value is then read later tha
 side effect; `effects` counts those, and a scan makes the test one subtraction. Comparisons that decide a branch leave their result in the flags.
 Operators with a known value become that constant, and their operands produce nothing.
 
+**Structs in calls.** `var_uses` notes which variables are assigned to, and which have their address taken; the rest can change only through code that names
+them. So an argument needs no copy if it is such a variable and the function, when known, leaves its parameter alone. A struct result is built directly in
+the variable it initialises or is assigned to, if no argument mentions that variable, and `return f(x)` passes on the caller's own place for the result.
+
 ### 9.2 Emission
 
 1. A token emits its own code first: branches for `if`, `&&`, `?`, and so on.
@@ -567,7 +571,7 @@ including writing a PE file from the GPU.
 | Hundreds of small passes dominate small inputs | Merge passes; share sizing kernels; batch files |
 | Windows resets the GPU during a long submission | A 5.7 s submission of 47 ms passes survived **[tested]**. Keep each pass short |
 | Sorting slows down at large sizes | 64 M items sort at about a fifth of the 1 M rate. It has not mattered so far: 64 MiB of source compiles in 0.26 s of GPU time |
-| Driver bugs in large kernels | Keep kernels small; compare with the CPU models. In `walk`, `v & (v - 1)` on a `ulong` was nonzero even for 0; 32 bits work |
+| Driver bugs in large kernels | Keep kernels small; compare with the CPU models. `tools/samecode.py` compares whole executables, after `cut` wrote two wrong bytes only on the GPU. In `walk`, `v & (v - 1)` on a `ulong` was nonzero even for 0; 32 bits work |
 
 ## 13. Evidence
 

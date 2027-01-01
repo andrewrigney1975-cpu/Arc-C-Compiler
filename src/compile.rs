@@ -747,6 +747,10 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "quiet_static", 0)?;
     p.scan(TOK, TMP, "t0", "nocode")?;
     p.pass(TOK, "quiet", 0)?;
+    p.pass(TOK, "places", 0)?;
+    p.pass(DCL, "var_clear", 0)?;
+    p.pass(TOK, "var_uses", 0)?;
+    p.pass(TOK, "call_facts", 0)?;
     p.pass(DCL, "local_size", 0)?;
     p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
     p.pass(TOK, "temps", 0)?;
@@ -756,7 +760,6 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(FUNC, "param_offsets", 0)?;
     p.pass(TOK, "slot_delta", 0)?;
     p.scan(TOK, TMP, "t1", "sd")?;
-    p.pass(TOK, "places", 0)?;
     p.pass(TOK, "effects", 0)?;
     p.scan(TOK, TMP, "t0", "eff")?;
     p.pass(TOK, "fold_nodes", 0)?;

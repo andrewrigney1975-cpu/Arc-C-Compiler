@@ -21,16 +21,16 @@ static bool is_argument(constant Ctx *c, uint t) {
     uint p = c->parent[t];
     return p != NONE && c->role[t] != N_ARG && (c->role[p] == N_ARG || (c->role[p] == N_CALL && c->rc[p] == t));
 }
-// Struct arguments passed by address need a copy, unless the struct is itself temporary.
-static bool copies_argument(constant Ctx *c, uint t) {
-    uint r = c->role[strip_groups(c, t)];
-    return is_argument(c, t) && r != N_CALL && r != N_LITERAL && by_address(c, c->ty[t]);
-}
+// Flags in `calls`, for a call and for an argument.
+#define CF_PLAIN 1  // the function has a prototype and no variable arguments
+#define CF_RETURN 2 // the result goes where this function's own result goes
+#define CF_VAR 4    // the result goes to the local variable that it initialises or is assigned to
+#define CF_COPY 8   // a struct passed by address, of which the function needs its own copy
 // Size of the frame temporary that node t needs, a multiple of 8.
 static uint temp_size(constant Ctx *c, uint t) {
     uint r = c->role[t];
     if (r <= N_SEP || (r != N_LITERAL && !is_struct(c, c->ty[t]))) return 0;
-    return r == N_LITERAL || r == N_CALL || copies_argument(c, t) ? (size_of(c, c->ty[t]) + 7) & ~7u : 0;
+    return r == N_LITERAL || (r == N_CALL && !(c->calls[t] & (CF_RETURN | CF_VAR))) || (c->calls[t] & CF_COPY) ? (size_of(c, c->ty[t]) + 7) & ~7u : 0;
 }
 
 typedef struct {
@@ -282,6 +282,7 @@ static void convert_rax(Out *o, uint from, uint to) {
     cut(o, RAX, to);
 }
 
+inline bool is_step(uint r) { return r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC; }
 inline uint basic_size_of(uint t) { return IS_PTR(t) ? 8 : basic_size(t); }
 // Positions relative to code offset 0.
 static uint func_offset(constant Ctx *c, uint dcl) {
@@ -537,16 +538,32 @@ static uint temp_offset(constant Ctx *c, uint t) {
     return -(SAVED + c->fn_locals[f] + c->tmp_off[t] - c->tmp_off[c->func_tok[f]] + temp_size(c, t));
 }
 
+// The variable that call t with CF_VAR fills.
+static Arg result_place(constant Ctx *c, uint t) {
+    uint top = t;
+    while (c->parent[top] != NONE && c->role[c->parent[top]] == N_GROUP) top = c->parent[top];
+    uint p = c->parent[top], to = p == NONE ? NONE : strip_groups(c, c->lc[p]);
+    Arg a = {A_ADDR, RBP, p == NONE ? c->dcl_loc[c->ini_own[top]] + c->ini_off[top] : c->dcl_loc[c->pl_dcl[to]] + c->pl_off[to], TY_VOID, false, 0};
+    return a;
+}
+
 static void emit_call(Out *o, uint t, uint s) {
     constant Ctx *c = o->c;
     uint n = c->aux[t], fn = strip_groups(c, c->lc[t]), hidden = by_address(c, c->ty[t]);
-    if (hidden) mem(o, 1, 0x8d, RCX, RBP, temp_offset(c, t)); // where to put the result
+    uint known = c->calls[t];
+    if (hidden) { // where to put the result
+        if (known & CF_RETURN) mem(o, 1, 0x8b, RCX, RBP, 16);
+        else if (known & CF_VAR) fetch(o, RCX, result_place(c, t));
+        else mem(o, 1, 0x8d, RCX, RBP, temp_offset(c, t));
+    }
     uint arg = c->rc[t];
     for (uint i = n; i-- > 0;) {
         uint k = i + hidden, a = i ? c->rc[arg] : arg, ty = c->conv[a] != TY_NONE ? c->conv[a] : value_type(c, a);
         uint reg = k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : k == 3 ? R9 : RAX;
         if (i) arg = c->lc[arg];
-        fetch(o, reg, arg_of(o, a, s + 1 + i, R10));
+        Arg v = arg_of(o, a, s + 1 + i, R10);
+        if (k < 4 && is_float(ty) && (known & CF_PLAIN)) { fetch_xmm(o, k, v, ty); continue; }
+        fetch(o, reg, v);
         if (k < 4) { if (is_float(ty)) xmm_from(o, k, reg); continue; } // variadic functions look in both kinds of register
         b4(o, 0x24848948); // mov [rsp + disp32], rax
         b4(o, 8 * k);
@@ -692,6 +709,10 @@ static void emit_node(Out *o, uint t) {
             Arg v = arg_of(o, x, s + 1, R10), to = object_arg(o, l, s, R8);
             uint bits = bits_of(c, l);
             if (is_struct(c, ty)) { // the value is the left side's address
+                if (c->calls[strip_groups(c, x)] & CF_VAR) { // already there
+                    if (!(flags & F_UNUSED)) fetch(o, RAX, to);
+                    break;
+                }
                 fetch(o, RAX, v);
                 fetch(o, RCX, to);
                 copy(o, size_of(c, ty));
@@ -721,7 +742,7 @@ static void emit_node(Out *o, uint t) {
         if (!in_rax) get(o, RAX, s);
         in_rax = true;
         if (!by_address(c, ty)) load(o, RAX, RAX, 0, unsigned_of_size(size_of(c, ty)));
-        else if (copies_argument(c, t)) {
+        else if (c->calls[t] & CF_COPY) {
             uint at = temp_offset(c, t);
             mem(o, 1, 0x8d, RCX, RBP, at);
             copy(o, size_of(c, ty));
@@ -755,14 +776,16 @@ static void prologue(Out *o, uint f) {
     }
     b3(o, 0xec8148); b4(o, size); // sub rsp, size
     for (uint i = 0; i < min(c->fn_slots[f], 7u); i++) mem(o, 1, 0x89, slot_reg[i], RBP, -8 * (i + 1));
-    mem(o, 1, 0x89, RCX, RBP, 16);
-    mem(o, 1, 0x89, RDX, RBP, 24);
-    mem(o, 1, 0x89, R8, RBP, 32);
-    mem(o, 1, 0x89, R9, RBP, 40);
     uint type = c->dcl_type[c->fn_dcl[f]] - TY_REC, k = by_address(c, c->ty_child[type]);
+    if (k) mem(o, 1, 0x89, RCX, RBP, 16);
     Params q = params_begin(c, type);
-    for (uint p = params_next(c, &q); p != NONE && k < 4; p = params_next(c, &q), k++)
-        if (is_float(c->dcl_type[p])) { b1(o, 0x66); mem(o, 0, 0x0fd6, k, RBP, 16 + 8 * k); } // movq [home], xmmK
+    uint p = params_next(c, &q);
+    for (; k < 4; k++) {
+        if (p == NONE && !q.variadic) break;
+        if (p != NONE && is_float(c->dcl_type[p])) { b1(o, 0x66); mem(o, 0, 0x0fd6, k, RBP, 16 + 8 * k); } // movq [home], xmmK
+        else mem(o, 1, 0x89, k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : R9, RBP, 16 + 8 * k);
+        if (p != NONE) p = params_next(c, &q);
+    }
 }
 static void epilogue(Out *o, uint f) {
     if (returns_zero(o->c, f)) b2(o, 0xc031); // main returns 0 by default
@@ -794,6 +817,7 @@ inline uint object_offset(constant Ctx *c, uint own) { return own & SYM_STR ? te
 static void emit_init(Out *o, uint root) {
     constant Ctx *c = o->c;
     uint ty = c->ini_ty[root], at = object_offset(c, c->ini_own[root]) + c->ini_off[root];
+    if (c->calls[strip_groups(c, root)] & CF_VAR) return; // already there
     Arg v = arg_of(o, root, c->sd[c->lo[root]], R10), to = {A_ADDR, RBP, at, ty, false, 0};
     if (is_scalar(ty) && !c->ini_bits[root]) { store_arg(o, to, v, ty); return; }
     fetch(o, RAX, v);
@@ -866,6 +890,7 @@ static void emit_self(Out *o, uint t) {
         if (c->kind[t - 1] == K_RETURN) { jump(o, exit); return; }
         if (root == NONE) return;
         if (c->kind[before] == K_RETURN) {
+            if (c->calls[strip_groups(c, root)] & CF_RETURN) { mem(o, 1, 0x8b, RAX, RBP, 16); jump(o, exit); return; }
             fetch(o, RAX, arg_of(o, root, 0, R10));
             if (is_float(c->conv[root] != TY_NONE ? c->conv[root] : type)) bn(o, XMM0_FROM_RAX, 5);
             if (is_struct(c, type)) {
@@ -1001,6 +1026,82 @@ PASS(slot_delta, S_TOK) {
     c->t1[i] = d;
 }
 
+// ---- What happens to local variables, and calls ------------------------------
+
+#define V_WRITTEN 1 // after its initialisation
+#define V_ESCAPES 2 // its address is taken, so others may read or write it
+
+PASS(var_clear, S_DCL) { c->dcl_var[i] = 0; }
+PASS(var_uses, S_TOK) {
+    if (c->nocode[i] || c->role[i] != N_ID || c->kind[i] == K_VA) return;
+    uint d = c->use[i], t = i, p = c->parent[t], flag = 0;
+    if (c->dcl_kind[d] != D_VAR && c->dcl_kind[d] != D_PARAM) return;
+    // Up to the largest part of an expression that is still within the variable.
+    while (p != NONE && (c->role[p] == N_GROUP || c->role[p] == N_DOT || (c->role[p] == N_INDEX && c->lc[p] == t && rec_kind(c, c->ty[t]) == R_ARRAY))) { t = p; p = c->parent[t]; }
+    uint r = p == NONE ? N_NONE : c->role[p];
+    if (rec_kind(c, c->ty[t]) == R_ARRAY || r == N_ADDR) flag = V_ESCAPES;
+    else if (is_step(r) || ((r == N_ASSIGN || r == N_OPASSIGN) && c->lc[p] == t)) flag = V_WRITTEN;
+    if (flag) atomic_or(ATOMIC(c->dcl_var[d]), flag);
+}
+// The local variable that node t is, or is a part of, if only code that names it can change it. Else NONE.
+static uint private_var(constant Ctx *c, uint t) {
+    for (;;) {
+        t = strip_groups(c, t);
+        uint r = c->role[t], l = c->lc[t];
+        if (r == N_DOT || (r == N_INDEX && rec_kind(c, c->ty[l]) == R_ARRAY)) { t = l; continue; }
+        if (r != N_ID || c->kind[t] == K_VA) return NONE;
+        uint d = c->use[t];
+        bool mine = c->dcl_kind[d] == D_PARAM || (c->dcl_kind[d] == D_VAR && !has_storage(c, d));
+        return mine && !(c->dcl_var[d] & V_ESCAPES) ? d : NONE;
+    }
+}
+inline uint called_type(constant Ctx *c, uint call) { return TY_ID(value_type(c, strip_groups(c, c->lc[call]))) - TY_REC; }
+
+// Does argument t need a copy? Not if the function leaves its parameter alone, and nothing it calls can change the original.
+static bool needs_copy(constant Ctx *c, uint t) {
+    uint r = c->role[strip_groups(c, t)];
+    if (r == N_CALL || r == N_LITERAL) return false; // itself temporary
+    if (private_var(c, t) == NONE) return true;
+    uint p = c->parent[t], above = 0, n = 0;
+    bool first = c->role[p] == N_ARG && c->lc[p] == t;
+    for (; c->role[p] == N_ARG; p = c->parent[p]) above++;
+    uint at = first || !above ? 0 : c->aux[p] - above, fn = strip_groups(c, c->lc[p]);
+    if (!direct_call(c, fn)) return true;
+    uint def = c->dcl_def[c->use[fn]];
+    if (def == NONE) return true;
+    Params q = params_begin(c, c->dcl_type[def] - TY_REC);
+    for (uint d = params_next(c, &q); d != NONE; d = params_next(c, &q), n++)
+        if (n == at) return c->dcl_var[d] != 0;
+    return true;
+}
+PASS(call_facts, S_TOK) {
+    c->calls[i] = 0;
+    uint ty = c->ty[i], r = c->role[i], flags = 0;
+    if (c->nocode[i] || r <= N_SEP) return;
+    if (by_address(c, ty) && is_argument(c, i) && needs_copy(c, i)) flags = CF_COPY;
+    if (r != N_CALL) { c->calls[i] = flags; return; }
+    Params q = params_begin(c, called_type(c, i));
+    while (params_next(c, &q) != NONE) {}
+    if (!q.variadic && !q.unprototyped) flags |= CF_PLAIN;
+    uint t = i, d = NONE;
+    while (c->parent[t] != NONE && c->role[c->parent[t]] == N_GROUP) t = c->parent[t];
+    uint p = c->parent[t], k = c->kind[c->hi[t] + 1];
+    if (by_address(c, ty)) {
+        if (p != NONE) { if (c->role[p] == N_ASSIGN && c->rc[p] == t && c->pl_kind[strip_groups(c, c->lc[p])] == PL_VAR) d = private_var(c, c->lc[p]); }
+        else if (c->ini_ty[t] != NONE) {
+            uint own = c->ini_own[t];
+            if (!(own & SYM_STR) && !has_storage(c, own) && !(c->dcl_var[own] & V_ESCAPES)) d = own;
+        } else if (k == ';' && c->lo[t] && c->kind[c->lo[t] - 1] == K_RETURN) flags |= CF_RETURN;
+        // The function may fill its result before it has read all arguments.
+        if (d != NONE && c->hi[i] - c->lo[i] < 500) {
+            uint j = c->lo[i];
+            while (j <= c->hi[i] && !(c->role[j] == N_ID && c->use[j] == d)) j++;
+            if (j > c->hi[i]) flags |= CF_VAR;
+        }
+    }
+    c->calls[i] = flags;
+}
+
 PASS(local_size, S_DCL) {
     uint k = c->dcl_kind[i], size = 0;
     if (k == D_VAR && !has_storage(c, i)) {
@@ -1065,14 +1166,13 @@ PASS(effects, S_TOK) {
     c->t0[i] = !c->nocode[i] && (r == N_CALL || r == N_ASSIGN || r == N_OPASSIGN || r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC);
 }
 
-inline bool is_step(uint r) { return r == N_PREINC || r == N_PREDEC || r == N_POSTINC || r == N_POSTDEC; }
 // Can the user of node t, which is t's outermost pair of parentheses, work with the value or place itself?
 static bool folds(constant Ctx *c, uint t) {
     uint b = strip_groups(c, t), q = c->role[b] == N_ADDR ? strip_groups(c, c->rc[b]) : b, have = value_type(c, t), to = c->conv[t], p = c->parent[t];
     bool number = is_imm(c, t), reads = !number && q == b && c->ld[b];
     if (!number) {
         for (uint g = t; g != b; g = c->rc[g]) if (needs_code(value_type(c, c->rc[g]), c->conv[c->rc[g]])) return false;
-        if (!c->pl_kind[q] || (q != b && c->ld[q]) || (q == b && is_struct(c, c->ty[b]) && is_argument(c, t))) return false;
+        if (!c->pl_kind[q] || (q != b && c->ld[q]) || (q == b && is_struct(c, c->ty[b]) && is_argument(c, t) && ((c->calls[t] & CF_COPY) || !by_address(c, c->ty[b])))) return false;
         if (reads && (bits_of(c, b) || spare_bits(c->ty[b]))) return false;
         if (needs_code(have, to) && !(reads && is_int(have) && !is_bitint(have) && !is_bitint(to) && is_wide(to))) return false;
     }
