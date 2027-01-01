@@ -62,6 +62,11 @@ static uint brace_kind(constant Ctx *c, uint t) {
     if (k == '=' || k == ',') return B_INIT;
     if (k == K_STRUCT || k == K_UNION) return B_STRUCT;
     if (k == K_ENUM) return B_ENUM;
+    if (k == T_ID || is_type_word(k) || is_qualifier(k)) { // `enum name : type {`
+        uint q = p;
+        while (q && (c->kind[q] == T_ID || is_type_word(c->kind[q]) || is_qualifier(c->kind[q]))) q--;
+        if (q && c->kind[q] == ':' && c->link[L_STD] == STD_C23 && (c->kind[q - 1] == K_ENUM || (q > 1 && c->kind[q - 2] == K_ENUM))) return B_ENUM;
+    }
     if (k == T_ID && p) {
         uint q = c->kind[p - 1];
         return q == K_STRUCT || q == K_UNION ? B_STRUCT : q == K_ENUM ? B_ENUM : B_NONE;
@@ -327,6 +332,21 @@ static uint basic_type(uint seen, uint longs) {
     return (longs == 2 ? TY_LLONG : longs ? TY_LONG : TY_INT) + u;
 }
 
+static uint type_bit(uint k) {
+    switch (k) {
+        case K_VOID: return 1;
+        case K_CHAR: return 2;
+        case K_SHORT: return 4;
+        case K_INT: return 8;
+        case K_FLOAT: return 16;
+        case K_DOUBLE: return 32;
+        case K_SIGNED: return 64;
+        case K_UNSIGNED: return 128;
+        case K_BOOL: return 256;
+    }
+    return 0;
+}
+
 // Reads declaration specifiers, then marks where each declarator starts.
 PASS(ds_walk, S_DS) {
     uint s = c->ds_tok[i], t = s, flags = 0, seen = 0, longs = 0, base = NONE;
@@ -349,32 +369,46 @@ PASS(ds_walk, S_DS) {
         else if (k == K_VOLATILE) flags |= DF_VOLATILE;
         else if (is_qualifier(k) || k == K_INLINE || k == K_AUTO || k == K_REGISTER || k == K_NORETURN) {}
         else if (k == K_TYPEDEF) flags |= DF_TYPEDEF;
+        else if (k == K_CONSTEXPR) flags |= DF_CONSTEXPR | DF_CONST | (ctx & DF_FILE ? DF_STATIC : 0);
         else if (k == K_EXTERN) flags |= DF_EXTERN;
         else if (k == K_STATIC) flags |= DF_STATIC;
-        else if (k == K_VOID) bit = 1;
-        else if (k == K_CHAR) bit = 2;
-        else if (k == K_SHORT) bit = 4;
-        else if (k == K_INT) bit = 8;
-        else if (k == K_FLOAT) bit = 16;
-        else if (k == K_DOUBLE) bit = 32;
-        else if (k == K_SIGNED) bit = 64;
-        else if (k == K_UNSIGNED) bit = 128;
-        else if (k == K_BOOL) bit = 256;
+        else if (type_bit(k)) bit = type_bit(k);
         else if (k == K_LONG) longs++;
         else if (k == K_COMPLEX || k == K_IMAGINARY) { fail(c, t, E_UNSUPPORTED); return; }
         else if ((k == K_STRUCT || k == K_UNION || k == K_ENUM) && base == NONE && !seen && !longs) {
             c->isdecl[t] = 1;
             c->ds_ref[i] = t;
             base = k == K_ENUM ? TY_INT : TY_REC + t;
+            uint word = t, under = TY_INT;
             if (k != K_ENUM) c->ty_kind[t] = R_TAG; // resolved once tags are known
+            else if (c->link[L_STD] == STD_C23) { c->ty_kind[t] = R_TAG; base = TY_REC + t; }
             if (c->kind[t + 1] == T_ID) {
                 c->isdecl[++t] = 1;
                 // Bodies and `struct S;` declare the tag. Other mentions only use it.
                 if (c->kind[t + 1] == '{' || (c->kind[t + 1] == ';' && t == s + 1)) c->t3[t] = 1;
             }
+            uint name = t, first = c->kind[t + 1] == ':' ? c->kind[t + 2] : 0;
+            if (k == K_ENUM && c->link[L_STD] == STD_C23 && (is_type_word(first) || is_qualifier(first) || (first == T_ID && (c->kind[t + 3] == '{' || !(ctx & DF_MEMBER))))) {
+                uint some = 0, l = 0; // the type it is stored as
+                under = TY_NONE;
+                for (c->isdecl[++t] = 1;; t++) {
+                    uint q = c->kind[t + 1], one = type_bit(q);
+                    if (q == K_LONG) l++;
+                    else if (q == T_ID && !some && !l && under == TY_NONE) { under = TY_REC + t + 1; c->ty_kind[t + 1] = R_ALIAS; }
+                    else if (one && !(some & one) && under == TY_NONE) some |= one;
+                    else if (!is_qualifier(q)) break;
+                    c->isdecl[t + 1] = 1;
+                }
+                if (under == TY_NONE && (some || l)) under = basic_type(some, l);
+                if (under < TY_REC && !is_int(under)) { fail(c, t + 1, E_TYPE); return; }
+                if (c->kind[name] == T_ID && (c->kind[t + 1] == '{' || c->kind[t + 1] == ';')) c->t3[name] = 1;
+                c->ty_child[word] = under;
+                c->ty_n[word] = 1; // marks that it was chosen
+            }
+            if (k == K_ENUM && c->kind[t + 1] == '{') c->ty_child[t + 1] = under;
             if (k != K_ENUM && c->kind[t + 1] == '{') c->ty_kind[t + 1] = k == K_STRUCT ? R_STRUCT : R_UNION;
             if (c->kind[t + 1] == '{') { t = c->match[t + 1]; c->isdecl[c->match[t]] = 1; }
-            else if (c->kind[t] != T_ID) { fail(c, t + 1, E_NAME); return; }
+            else if (c->kind[name] != T_ID) { fail(c, t + 1, E_NAME); return; }
         } else if (k == T_ID && base == NONE && !seen && !longs) {
             c->ds_ref[i] = t;
             base = TY_REC + t; // an alias record, filled in once names are known
@@ -439,7 +473,7 @@ PASS(dcl_walk, S_DCL) {
         uint p = c->kind[t - 1];
         c->dcl_name[i] = t;
         c->dcl_kind[i] = p == K_STRUCT || p == K_UNION || p == K_ENUM ? D_TAG : D_ENUMC;
-        c->dcl_type[i] = TY_INT;
+        c->dcl_type[i] = c->dcl_kind[i] == D_ENUMC ? c->ty_child[c->enc[t]] : TY_INT;
         c->dcl_end[i] = t + 1;
         c->dcl_scope[i] = block_end(c, t);
         return;
@@ -503,6 +537,7 @@ PASS(dcl_walk, S_DCL) {
     else ok = after == ',' || after == ';' || after == '=' || (body && func && !(flags & DF_TYPEDEF));
     if (!ok) { fail(c, r, name == NONE ? E_NAME : E_UNEXPECTED); return; }
     if (name == NONE && !(flags & (DF_PARAM | DF_ABSTRACT)) && !((flags & DF_MEMBER) && (after == ':' || t == r && after == ';' && start == t))) { fail(c, r, E_NAME); return; }
+    if ((flags & DF_CONSTEXPR) && after != '=') { fail(c, r, E_INIT); return; }
     if (after == ':' && (flags & DF_ABSTRACT)) c->lab[r] = 1;
     c->t_data[i] = qual; // without what a typedef adds `levels` further in
     c->t_bss[i] = levels;
@@ -599,6 +634,12 @@ static bool tag_body(constant Ctx *c, uint d) { return c->kind[c->dcl_end[d]] ==
 PASS(tag_links, S_TOK) {
     if (c->ty_kind[i] != R_TAG) return;
     uint n = i + 1;
+    bool is_enum = c->kind[i] == K_ENUM;
+    if (is_enum) {
+        c->ty_kind[i] = R_ENUM;
+        if (c->ty_n[i] == 1) return; // has the type already
+        if (c->kind[n] == '{' || c->kind[n + 1] == '{') { c->ty_child[i] = TY_INT; return; }
+    }
     if (c->kind[n] == '{') { c->ty_child[i] = n; return; }
     if (c->kind[n + 1] == '{') { c->ty_child[i] = n + 1; return; }
     uint name = c->val[n] | TAG, d = lookup(c, name, n + 1), lo = rows_from(c, name), hi = lo == NONE ? 0 : rows_to(c, name);
@@ -609,6 +650,15 @@ PASS(tag_links, S_TOK) {
             if (end < i || unit_of(c, c->dcl_name[o]) != u) continue;
             if (c->kind[end] == '}' ? c->match[end] < i : true) d = o;
         }
+    }
+    if (is_enum) {
+        uint under = TY_INT;
+        for (uint j = lo; d != NONE && j < hi; j++) {
+            uint o = c->sy_dcl[j], word = c->dcl_name[o] - 1;
+            if (c->dcl_scope[o] == c->dcl_scope[d] && c->kind[word] == K_ENUM && c->ty_n[word] == 1) { under = c->ty_child[word]; break; }
+        }
+        c->ty_child[i] = under;
+        return;
     }
     uint rec = n;
     if (d != NONE) {
@@ -632,6 +682,7 @@ static uint canon(constant Ctx *c, uint t) {
         if (id < TY_REC) return t;
         uint k = c->ty_kind[id - TY_REC], to = c->ty_child[id - TY_REC];
         if (k == R_ALIAS) t = c->dcl_type[to] + (t - id);
+        else if (k == R_ENUM) t = to + (t - id);
         else if (k == R_TAG) t = TY_REC + to + (t - id);
         else return t;
     }

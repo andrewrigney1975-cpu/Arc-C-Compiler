@@ -13,6 +13,8 @@ python tools/cpu.py target/release/arccc.exe --c11 --fuzz 500 tests/c11/*
 python tools/cpu.py target/release/arccc.exe --fuzz 500 tests/c23/*
 rm -rf target/generic && python tools/genericfuzz.py target/generic 20 "${2:-1}"
 python tools/cpu.py target/release/arccc.exe --c11 target/generic/*.c
+rm -rf target/constants && python tools/constfuzz.py target/constants 40 "${2:-1}"
+python tools/cpu.py target/release/arccc.exe target/constants/*.c
 cargo test --no-fail-fast
 python tools/fuzz.py target/release/arccc.exe "${1:-200}" "${2:-1}"
 python tools/ppfuzz.py target/release/arccc.exe 60 "${2:-1}"

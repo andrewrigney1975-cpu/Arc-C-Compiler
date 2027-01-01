@@ -69,6 +69,6 @@ PASS(init_place, S_TOK) {
 // Static objects need values known now.
 PASS(init_check, S_EXPR) {
     uint t = c->ex_tok[i], ty = c->ini_ty[t], own = c->ini_own[t];
-    if (ty == NONE || (own & SYM_STR) || !has_storage(c, own) || rec_kind(c, ty) == R_ARRAY || c->ty[t] == TY_NONE) return;
+    if (ty == NONE || (own & SYM_STR) || !(has_storage(c, own) || (decl_flags(c, own) & DF_CONSTEXPR)) || rec_kind(c, ty) == R_ARRAY || c->ty[t] == TY_NONE) return;
     if (!is_scalar(ty) || !(is_num(c, t) || (c->cst[t] == C_ADDR && size_of(c, ty) == 8 && !is_float(ty)))) fail(c, c->lo[t], E_NOT_CONST);
 }

@@ -26,6 +26,7 @@ PASS(rec_flag, S_TOK) {
     else if (k == '{' && i && c->kind[i - 1] == ')' && c->role[c->match[i - 1]] == N_LITERAL) d = literal_dcl(c, c->match[i - 1]);
     if (d != NONE) {
         uint a = open_array(c, d);
+        if (k == '=' && is_named_constant(c, d)) flag = 1;
         if (a != NONE) {
             if (a < c->dcl_tok[d]) fail(c, i, E_UNSUPPORTED); // the size belongs to a typedef
             flag = 1;
@@ -69,7 +70,8 @@ static bool ready(constant Ctx *c, uint lo, uint hi, uint self, uint round) {
         if (c->dcl_kind[d] == D_ENUMC) {
             uint when = c->dcl_size[d];
             if (!(when < round || (when != NONE && c->enc[c->dcl_tok[d]] == self))) return false;
-        } else if (c->dcl_kind[d] != D_TYPEDEF && pending(c, c->dcl_type[d], true, round)) return false;
+        } else if (is_named_constant(c, d) && !(c->dcl_size[d] < round)) return false;
+        else if (c->dcl_kind[d] != D_TYPEDEF && pending(c, c->dcl_type[d], true, round)) return false;
     }
     return true;
 }
@@ -162,7 +164,7 @@ static uint layout(constant Ctx *c, Work *w, Layout *s, uint t) {
 }
 
 // Numbers the enumerators from token *p on.
-static uint enumerate(constant Ctx *c, Work *w, uint *p, uint *next) {
+static uint enumerate(constant Ctx *c, Work *w, uint *p, ulong *next) {
     while (c->kind[*p] == T_ID) {
         uint d = c->t2x[*p], q = *p + 1;
         if (c->kind[q] == '=') {
@@ -171,12 +173,33 @@ static uint enumerate(constant Ctx *c, Work *w, uint *p, uint *next) {
             if (int_constant(c, w, q, E_NOT_CONST, &v) == NEED) return NEED;
             *next = v;
         }
-        c->dcl_off[d] = (*next)++;
+        if (!is_int(c->dcl_type[d])) { fail(c, c->enc[*p], E_TYPE); return DONE; }
+        if (*next != wrap(*next, c->dcl_type[d])) fail(c, *p, E_INEXACT);
+        c->dcl_off[d] = (uint)*next;
+        c->dcl_bits[d] = (uint)(*next >> 32);
+        (*next)++;
         if (c->dcl_size[d] == NONE) c->dcl_size[d] = w->round; // a retry must not make it look new
         if (c->kind[q] == ',') q++;
         else if (c->kind[q] != '}') { fail(c, q, E_UNEXPECTED); return DONE; }
         *p = q;
     }
+    return DONE;
+}
+
+// The value of the constexpr variable whose '=' is t.
+static uint named_constant(constant Ctx *c, Work *w, uint t) {
+    uint d = c->eroot[t], to = c->dcl_type[d], root = c->eroot[init_end(c, t + 1 + (c->kind[t + 1] == '{'))];
+    if (root == NONE) { fail(c, t, E_INIT); return DONE; }
+    if (!typed(w, root)) return NEED;
+    if (c->ty[root] == TY_NONE) return DONE;
+    uint from = value_type(c, root);
+    if (!is_num(c, root)) { fail(c, c->lo[root], E_NOT_CONST); return DONE; }
+    ulong v = c->cval[root], got = is_arith(from) && is_arith(to) ? const_convert(v, from, to) : v;
+    bool exact = is_float(from) ? const_convert(got, to, from) == v : !is_int(to) || !is_int(from) || (got == v && ((long)v >= 0 || is_unsigned(from) == is_unsigned(to)));
+    if (is_arith(from) && is_arith(to) && !exact) fail(c, c->dcl_name[d], E_INEXACT);
+    c->dcl_off[d] = (uint)got;
+    c->dcl_bits[d] = (uint)(got >> 32);
+    c->dcl_size[d] = w->round;
     return DONE;
 }
 
@@ -189,13 +212,15 @@ static uint array_size(constant Ctx *c, Work *w, uint t) {
 }
 
 static bool resolve_row(constant Ctx *c, uint t, uint round) {
-    uint k = c->kind[t], a = 0, next = 0, p = t + 1, state;
+    uint k = c->kind[t], a = 0, p = t + 1, state;
+    ulong next = 0;
+    bool named = k == '=' && is_named_constant(c, c->eroot[t]);
     bool is_enum = k == '{' && c->bk[t] == B_ENUM, is_struct = k == '{' && c->bk[t] == B_STRUCT;
     Work w = {NONE, NONE, round};
     Layout s = {NONE, 0, 0, 1, 0, 0, 0, 1};
     Walk q;
     if (is_struct) s.d = next_member(c, t, first_dcl(c, t));
-    else if (k != '[' && !is_enum) { // an array whose initialiser decides its size
+    else if (k != '[' && !is_enum && !named) { // an array whose initialiser decides its size
         a = c->dcl_type[k == '=' ? c->eroot[t] : literal_dcl(c, c->match[t - 1])] - TY_REC;
         if (pending(c, c->ty_child[a], false, round)) return false;
         if (size_of(c, c->ty_child[a]) == UNKNOWN) { fail(c, t, E_INIT); return true; }
@@ -204,6 +229,7 @@ static bool resolve_row(constant Ctx *c, uint t, uint round) {
     for (;;) {
         if (k == '[') state = array_size(c, &w, t);
         else if (is_struct) state = layout(c, &w, &s, t);
+        else if (named) state = named_constant(c, &w, t);
         else if (is_enum) state = enumerate(c, &w, &p, &next);
         else state = walk(c, &w, &q, a + TY_REC, NONE, false);
         if (state != NEED) break;

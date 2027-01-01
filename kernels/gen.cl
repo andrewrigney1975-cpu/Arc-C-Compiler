@@ -423,7 +423,7 @@ static void emit_node(Out *o, uint t) {
     uint r = c->role[t], k = c->kind[t], ty = c->ty[t], conv = c->conv[t];
     uint s = c->sd[c->lo[t]], l = c->lc[t], x = c->rc[t];
     uint have = value_type(c, t);
-    if (is_num(c, t) && is_arith(ty) && (is_atom(r) || r == N_SIZEOF) && r != N_GROUP) {
+    if (is_num(c, t) && is_arith(ty) && (is_atom(r) || r == N_SIZEOF) && r != N_GROUP && !(r == N_ID && !c->ld[t] && c->dcl_kind[c->use[t]] == D_VAR)) { // not `&x` of a constexpr x
         uint reg = s < 7 ? slot_reg[s] : RAX;
         load_imm(o, reg, c->cval[t]); // already converted if the target is an integer
         if (s >= 7) put(o, s, RAX);

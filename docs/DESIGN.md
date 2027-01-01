@@ -385,6 +385,10 @@ Limits: a local variable is aligned to at most 16 bytes, and old-style parameter
 expression, and the rest is marked as producing no code. Types do not record what only `_Generic` can see, so a separate word holds `const`, `volatile`,
 and `signed char` for each level of a type, up to 10 levels. `restrict` is ignored.
 
+**`constexpr` and enums.** A `constexpr` variable with a single value is a row of the table of sizes and constants, like an enumerator, so array sizes and
+`case` can use it. It is still a variable with an address. Arrays and structs only have their values checked; their elements are not constants, as in C23.
+An enum's chosen type replaces `int` everywhere. An enum without one is always `int`, even if a value does not fit. Assigning to a `const` object is an error.
+
 **Structs.** Layout follows Clang's rules for Windows, including bit-fields and `#pragma pack`, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
@@ -475,10 +479,11 @@ correctly, but declare things with language extensions that the parser does not 
 | M9.1 | `-std=`, C11 and C23 literals, C23 preprocessor | Random macros match `clang -E -std=c23` |
 | M9.2 | C11 and C23 declarations | Each feature matches Clang; C99 results unchanged |
 | M9.3 | `_Generic` | Matches Clang, including on `const` pointers |
-| M10 | `typeof`, `auto`, `constexpr`, `nullptr`, enums with a chosen type | Random programs using them match Clang |
+| M10.1 | `constexpr`, enums with a chosen type | Random programs using them match Clang |
+| M10.2 | `typeof`, `auto`, `nullptr` | As M10.1 |
 | M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
 
-M1 to M9 are done. M10 and M11 are planned:
+M1 to M10.1 are done. M10.2 and M11 are planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.

@@ -276,8 +276,8 @@ static void type_node(constant Ctx *c, uint t) {
             uint d = c->use[t];
             if (d == NONE) return;
             if (c->dcl_kind[d] == D_ENUMC) {
-                c->ty[t] = TY_INT;
-                set_const(c, t, (ulong)(long)(int)c->dcl_off[d]);
+                c->ty[t] = c->dcl_type[d];
+                set_const(c, t, constant_of(c, d));
                 return;
             }
             uint ty = c->dcl_type[d];
@@ -286,6 +286,7 @@ static void type_node(constant Ctx *c, uint t) {
             c->ty[t] = ty;
             c->ld[t] = is_scalar(ty);
             if (c->dcl_kind[d] == D_FUNC || has_storage(c, d)) set_place(c, t, d, 0);
+            if (is_named_constant(c, d)) set_const(c, t, constant_of(c, d));
             return;
         }
         case N_STR: {
@@ -357,12 +358,15 @@ static void type_node(constant Ctx *c, uint t) {
             if (bits_of(c, x) || !take_address(c, x)) { fail(c, t, E_LVALUE); return; }
             c->ty[t] = c->ty[x] + PTR;
             c->qual[t] = c->qual[x] << Q_LEVEL;
+            uint s = strip_groups(c, x), d = c->role[s] == N_ID ? c->use[s] : NONE;
             if (c->cst[x] >= C_ADDR) set_addr(c, t, C_ADDR, c->csym[x], c->cval[x]);
+            else if (d != NONE && is_named_constant(c, d) && has_storage(c, d)) set_addr(c, t, C_ADDR, d, 0);
             return;
         case N_PREINC: case N_PREDEC: case N_POSTINC: case N_POSTDEC: {
             uint o = x == NONE ? l : x, ty = bits_of(c, o) ? c->ty[o] : value_type(c, o);
             if (!is_scalar(ty) || ty == PTR + TY_VOID) break;
             if (!take_address(c, o) || rec_kind(c, c->ty[o])) { fail(c, t, E_LVALUE); return; }
+            if (c->qual[o] & 1) { fail(c, t, E_READ_ONLY); return; }
             c->ty[t] = ty;
             c->qual[t] = c->qual[o] & ~Q_CV;
             return;
@@ -436,6 +440,7 @@ static void type_node(constant Ctx *c, uint t) {
         }
         case N_ASSIGN: case N_OPASSIGN: {
             if (!take_address(c, l) || rec_kind(c, c->ty[l]) == R_ARRAY || rec_kind(c, c->ty[l]) == R_FUNC) { fail(c, t, E_LVALUE); return; }
+            if (c->qual[l] & 1) { fail(c, t, E_READ_ONLY); return; }
             a = c->ty[l];
             c->ty[t] = a;
             c->qual[t] = c->qual[l] & ~Q_CV;

@@ -221,6 +221,11 @@ fn misplaced_tokens_are_errors() {
         ("int main(void) { return _Generic(1.0, int: 1); }", "1:34: error: no association in _Generic matches the type of '1.0'"),
         ("int main(void) { return _Generic(1, int: 1, signed: 2); }", "1:34: error: two associations in _Generic match the type of '1'"),
         ("int main(void) { return _Generic(1, int: ); }", "1:42: error: expected an expression before ')'"),
+        ("constexpr unsigned char a = 256; int main(void) { return 0; }", "1:25: error: the type of 'a' cannot hold its value exactly"),
+        ("constexpr int a; int main(void) { return 0; }", "1:16: error: invalid initialiser at ';'"),
+        ("constexpr int a = 1; int main(void) { a = 2; return 0; }", "1:41: error: '=' would change something that is const"),
+        ("enum e : unsigned char { A = 255, B }; int main(void) { return 0; }", "1:35: error: the type of 'B' cannot hold its value exactly"),
+        ("typedef double d; enum e : d { A }; int main(void) { return 0; }", "1:30: error: expected a type before '{'"),
         ("struct t { char c; alignas(8) alignas(2 * 2) int v : 3; }; int main(void) { return 0; }", "1:50: error: invalid alignment for 'v'"),
     ] {
         let got = c.compile_with(&[src("t.c", text)], &Options { std: Std::C23, ..Default::default() }).unwrap();

@@ -45,6 +45,7 @@ enum {
     K_TYPEDEF = KW(28), K_UNION = KW(29), K_UNSIGNED = KW(30), K_VOID = KW(31), K_VOLATILE = KW(32),
     K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
     K_STATIC_ASSERT = KW(37), K_ALIGNAS = KW(38), K_ALIGNOF = KW(39), K_NORETURN = KW(40), K_GENERIC = KW(41), K_TRUE = KW(42), K_FALSE = KW(43),
+    K_CONSTEXPR = KW(45),
     K_VA = KW(44), // the address of a function's first variable argument, for <stdarg.h>
 };
 
@@ -215,7 +216,7 @@ inline bool is_type_word(uint k) {
 }
 inline bool is_qualifier(uint k) { return k == K_CONST || k == K_VOLATILE || k == K_RESTRICT; }
 inline bool is_storage(uint k) {
-    return k == K_TYPEDEF || k == K_EXTERN || k == K_STATIC || k == K_AUTO || k == K_REGISTER || k == K_INLINE || k == K_NORETURN || k == K_ALIGNAS;
+    return k == K_TYPEDEF || k == K_EXTERN || k == K_STATIC || k == K_AUTO || k == K_REGISTER || k == K_INLINE || k == K_NORETURN || k == K_ALIGNAS || k == K_CONSTEXPR;
 }
 inline bool is_decl_word(uint k) { return is_type_word(k) || is_qualifier(k) || is_storage(k); }
 
@@ -230,7 +231,7 @@ enum {
 #define TY_ID(t) ((t) & (PTR - 1))
 #define IS_PTR(t) ((t) >= PTR)
 #define UNKNOWN 0xffffffff
-enum { R_NOTHING, R_ALIAS, R_TAG, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind; the first three vanish early
+enum { R_NOTHING, R_ALIAS, R_TAG, R_ENUM, R_ARRAY, R_FUNC, R_STRUCT, R_UNION }; // ty_kind; the first four vanish early
 
 inline bool is_int(uint t) { return t >= TY_BOOL && t <= TY_ULLONG; }
 inline bool is_float(uint t) { return t >= TY_FLOAT && t <= TY_LDOUBLE; }
@@ -312,6 +313,7 @@ inline uint q_shift(uint q, uint levels) { return levels * Q_LEVEL < 32 ? q << l
 #define DF_CONST 256 // these three are in the order of the Q_ bits
 #define DF_VOLATILE 512
 #define DF_SCHAR 1024 // `signed char`, which otherwise equals char
+#define DF_CONSTEXPR 2048
 enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT, D_TAG }; // dcl_kind
 
 #define TAG 0x80000000u // added to a name to look among struct, union and enum tags
@@ -360,6 +362,10 @@ static uint next_member(constant Ctx *c, uint brace, uint d) {
 }
 
 inline uint decl_flags(constant Ctx *c, uint d) { return c->dcl_ds[d] == NONE ? 0 : c->ds_flags[c->dcl_ds[d]]; }
+// Is d a constexpr variable with a single value? That is in dcl_off and dcl_bits, as an
+// enumerator's is, and dcl_size has the round in which it became known.
+inline bool is_named_constant(constant Ctx *c, uint d) { return c->dcl_kind[d] == D_VAR && (decl_flags(c, d) & DF_CONSTEXPR) && is_scalar(c->dcl_type[d]); }
+inline ulong constant_of(constant Ctx *c, uint d) { return (ulong)c->dcl_bits[d] << 32 | c->dcl_off[d]; }
 // True for variables that live in the image rather than in a frame.
 inline bool has_storage(constant Ctx *c, uint d) {
     return c->dcl_kind[d] == D_VAR && (c->enc[c->dcl_tok[d]] == NONE || (decl_flags(c, d) & (DF_STATIC | DF_EXTERN)));

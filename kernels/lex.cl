@@ -219,8 +219,9 @@ constant char keyword_list[44][15] = {
     "true", "false", // from C23 on
 };
 // Other spellings, all from C23 on.
-constant struct { char name[14]; uchar kind; } keyword_names[5] = {
+constant struct { char name[14]; uchar kind; } keyword_names[6] = {
     {"bool", K_BOOL}, {"static_assert", K_STATIC_ASSERT}, {"alignas", K_ALIGNAS}, {"alignof", K_ALIGNOF}, {"__arccc_va", K_VA},
+    {"constexpr", K_CONSTEXPR},
 };
 
 kernel void name_size(global uint *st) {
@@ -261,7 +262,7 @@ GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, globa
     uint std = link[L_STD], known = std == STD_C23 ? 44 : std ? 42 : 37;
     if (len[t] <= 14) {
         for (uint k = 0; k < known; k++) if (text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
-        for (uint k = 0; k < 5 && std == STD_C23; k++) if (text_is(src, pos[t], len[t], keyword_names[k].name)) found = keyword_names[k].kind;
+        for (uint k = 0; k < 6 && std == STD_C23; k++) if (text_is(src, pos[t], len[t], keyword_names[k].name)) found = keyword_names[k].kind;
     }
     name_kind[s] = found;
 }
