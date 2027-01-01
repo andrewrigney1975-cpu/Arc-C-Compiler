@@ -11,3 +11,5 @@ date,commit,compiler,program,compile_ms,exe_bytes,code_bytes,run_s,note
 2027-01-01,627989c+,arccc,integers,148,3584,1942,0.72,cheaper struct calls
 2027-01-01,0c1490a+,arccc,spheres,154,29696,26993,19.52,floating point in xmm registers
 2027-01-01,0c1490a+,arccc,integers,147,3584,1942,0.66,floating point in xmm registers
+2027-01-01,415f142+,arccc,spheres,169,28672,26041,15.80,variables in registers
+2027-01-01,415f142+,arccc,integers,158,3584,1806,0.50,variables in registers

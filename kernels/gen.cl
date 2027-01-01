@@ -56,7 +56,10 @@ static void rr(Out *o, uint wide, uint op, uint reg, uint rm) {
     b1(o, op & 255);
     b1(o, 0xc0 | (reg & 7) << 3 | (rm & 7));
 }
-enum { PL_NONE, PL_VAR, PL_SLOT }; // pl_kind
+enum { PL_NONE, PL_VAR, PL_PTR, PL_SLOT }; // pl_kind: in a variable, where a pointer variable points, where a slot points
+#define V_WRITTEN 1 // dcl_var: assigned to after its initialisation
+#define V_ESCAPES 2 // its address is taken, so others may read or write it
+#define V_REG 4     // may live in a register
 #define RIP 16 // as a base: disp is then a position relative to code offset 0
 // Opcode with a register and [base + index * 2^scale + disp]. Without an index that is NONE.
 static void mem_at(Out *o, uint wide, uint op, uint reg, uint base, uint index, uint scale, uint disp) {
@@ -297,7 +300,7 @@ static uint var_offset(constant Ctx *c, uint dcl) { return c->dcl_loc[c->dcl_def
 
 // Where the value of an expression is when its user needs it: in a register, a number, in memory, or the address of something
 // in memory. Variables, constants and members that are used at once emit no code of their own (see `folds`).
-enum { A_REG, A_IMM, A_MEM, A_ADDR, A_XMM };
+enum { A_REG, A_IMM, A_MEM, A_ADDR, A_XMM, A_WIDE }; // A_WIDE: a 32-bit register that must be extended
 typedef struct { uint kind, reg, disp, type; bool wide; ulong v; } Arg; // reg: also the base of an address
 
 #define F_GONE 1   // the user of this node reads it with arg_of
@@ -313,15 +316,20 @@ static Arg slot_arg(Out *o, uint s) {
     Arg a = {s < 7 ? A_REG : A_MEM, s < 7 ? slot_reg[s] : RBP, s < 7 ? 0 : o->spill - 8 * (s - 7), TY_ULLONG, false, 0};
     return a;
 }
-// The address of place t, whose slot is s. scratch may receive a pointer that is in the frame.
+// The address of place t, whose slot is s, or the register it is. scratch may receive a pointer that is in the frame.
 static Arg place_arg(Out *o, uint t, uint s, uint scratch) {
     constant Ctx *c = o->c;
     Arg a = {A_ADDR, s < 7 ? slot_reg[s] : scratch, c->pl_off[t], c->ty[t], false, 0};
     if (c->pl_kind[t] == PL_VAR) {
-        uint d = c->pl_dcl[t];
+        uint d = c->pl_dcl[t], own = c->dcl_reg[d];
+        if (own) { a.kind = own >= XMM ? A_XMM : A_REG; a.reg = own & 31; return a; }
         bool fixed = has_storage(c, d);
         a.reg = fixed ? RIP : RBP;
         a.disp += fixed ? var_offset(c, d) : c->dcl_loc[d];
+    } else if (c->pl_kind[t] == PL_PTR) {
+        uint d = c->pl_dcl[t];
+        a.reg = c->dcl_reg[d];
+        if (!a.reg) { mem(o, 1, 0x8b, scratch, RBP, c->dcl_loc[d]); a.reg = scratch; }
     } else if (s >= 7) get(o, scratch, s);
     return a;
 }
@@ -336,8 +344,9 @@ static Arg arg_of(Out *o, uint t, uint s, uint scratch) {
     if (address) b = strip_groups(c, c->rc[b]);
     a = place_arg(o, b, s, scratch);
     if (address || !c->ld[b]) return a;
-    a.kind = A_MEM;
     a.wide = basic_size_of(c->ty[b]) < 8 && is_wide(to);
+    if (a.kind == A_ADDR) a.kind = A_MEM;
+    else if (a.wide) a.kind = A_WIDE;
     return a;
 }
 // The address of the object that operand t stands for.
@@ -353,6 +362,7 @@ static void xmm_copy(Out *o, uint to, uint from) { if (to != from) rr(o, 0, 0x0f
 static void fetch(Out *o, uint reg, Arg a) {
     if (a.kind == A_IMM) load_imm(o, reg, a.v);
     else if (a.kind == A_XMM) xmm_to(o, reg, a.reg);
+    else if (a.kind == A_WIDE) { if (is_unsigned(a.type)) rr(o, 0, 0x8b, reg, a.reg); else rr(o, 1, 0x63, reg, a.reg); }
     else if (a.kind == A_MEM) load_at(o, reg, a.reg, NONE, 0, a.disp, a.type, a.wide);
     else if (a.kind == A_REG || (!a.disp && a.reg != RIP)) { if (reg != a.reg) rr(o, 1, 0x8b, reg, a.reg); }
     else mem(o, 1, 0x8d, reg, a.reg, a.disp);
@@ -365,6 +375,8 @@ static void fetch_xmm(Out *o, uint x, Arg a, uint type) {
 }
 static void store_arg(Out *o, Arg to, Arg v, uint type) {
     uint size = IS_PTR(type) ? 8 : basic_size(type);
+    if (to.kind == A_REG) { fetch(o, to.reg, v); return; }
+    if (to.kind == A_XMM) { fetch_xmm(o, to.reg, v, type); return; }
     if (v.kind == A_IMM && to.reg != RIP && (size < 8 || (ulong)(long)(int)v.v == v.v)) {
         if (size == 2) b1(o, 0x66);
         mem(o, size == 8, size == 1 ? 0xc6 : 0xc7, 0, to.reg, to.disp);
@@ -513,6 +525,14 @@ static void store_part(Out *o, uint base, uint disp, uint type, uint bits) {
     shift_imm(o, is_unsigned(type) ? SHR : SAR, RAX, 64 - w);
 }
 
+// The same for a place that may be a register.
+static void load_place(Out *o, Arg p, uint type, uint bits) { if (p.kind == A_ADDR) load_part(o, p.reg, p.disp, type, bits); else fetch(o, RAX, p); }
+static void store_place(Out *o, Arg p, uint type, uint bits) {
+    if (p.kind == A_ADDR) store_part(o, p.reg, p.disp, type, bits);
+    else if (p.kind == A_XMM) xmm_from(o, p.reg, RAX);
+    else rr(o, 1, 0x8b, p.reg, RAX);
+}
+
 // ---- Nodes -------------------------------------------------------------------
 
 inline uint step_of(constant Ctx *c, uint t) { return IS_PTR(t) ? size_of(c, t - PTR) : 1; }
@@ -649,6 +669,8 @@ static void emit_node(Out *o, uint t) {
                     index = b.reg;
                 }
             }
+            if (a.kind == A_REG && c->pl_kind[t]) { fetch(o, reg, a); in_reg = true; break; } // a variable in a register
+            if (a.kind == A_XMM) { if (reg >= XMM) fetch_xmm(o, reg - XMM, a, ty); else fetch(o, reg, a); in_reg = true; break; }
             if (c->ld[t] && bits) { load_part(o, a.reg, a.disp, ty, bits); break; }
             if (c->ld[t] && reg >= XMM) { b1(o, prefix(ty == TY_FLOAT)); mem_at(o, 0, 0x0f10, reg - XMM, a.reg, index, scale, a.disp); }
             else if (c->ld[t]) load_at(o, reg, a.reg, index, scale, a.disp, ty, false);
@@ -673,8 +695,15 @@ static void emit_node(Out *o, uint t) {
             bool post = r == N_POSTINC || r == N_POSTDEC;
             if (r == N_PREDEC || r == N_POSTDEC) step = -step;
             Arg p = object_arg(o, of, s, R8);
-            if (post && !(flags & F_UNUSED) && p.reg == slot_reg[min(s, 6u)]) { rr(o, 1, 0x8b, R8, p.reg); p.reg = R8; }
-            load_part(o, p.reg, p.disp, ty, bits);
+            if (p.kind == A_REG && basic_size_of(ty) >= 4) { // count in the register itself
+                Arg by = {A_IMM, 0, 0, TY_LLONG, false, (ulong)(long)(int)step};
+                if (post && !(flags & F_UNUSED)) { fetch(o, RAX, p); put(o, s, RAX); }
+                alu(o, X_ADD, is_wide(ty), p.reg, by);
+                if (post) in_rax = false; else if (!(flags & F_UNUSED)) fetch(o, RAX, p);
+                break;
+            }
+            if (post && !(flags & F_UNUSED) && p.kind == A_ADDR && p.reg == slot_reg[min(s, 6u)]) { rr(o, 1, 0x8b, R8, p.reg); p.reg = R8; }
+            load_place(o, p, ty, bits);
             if (post && !(flags & F_UNUSED)) put(o, s, RAX);
             if (is_float(ty)) {
                 Arg a = {A_REG, RAX, 0, ty, false, 0}, one = {A_REG, RCX, 0, ty, false, 0};
@@ -685,12 +714,12 @@ static void emit_node(Out *o, uint t) {
                 alu(o, X_ADD, 1, RAX, by);
                 convert_rax(o, TY_LLONG, ty);
             }
-            store_part(o, p.reg, p.disp, ty, bits);
+            store_place(o, p, ty, bits);
             if (post) in_rax = false;
             break;
         }
         case N_BINARY: case N_OPASSIGN: {
-            bool assigns = r == N_OPASSIGN;
+            bool assigns = r == N_OPASSIGN, direct = false; // direct: works on a variable's own register
             uint op = assigns ? base_operator(k) : k, a_ty = value_type(c, l), b_ty = value_type(c, x);
             uint bits = assigns ? bits_of(c, l) : 0, left = field_type(ty, bits), as = c->conv[l] != TY_NONE ? c->conv[l] : a_ty, divide = 0;
             Arg p, a, b = arg_of(o, x, s + 1, R11);
@@ -698,15 +727,17 @@ static void emit_node(Out *o, uint t) {
                 as = IS_PTR(ty) ? ty : op == T_SHL || op == T_SHR ? promote(left) : common_type(left, b_ty);
                 p = object_arg(o, l, s, R8);
                 a = p;
-                a.kind = A_MEM;
+                if (p.kind == A_ADDR) a.kind = A_MEM;
                 if (bits || spare_bits(ty) || needs_code(ty, as)) {
-                    load_part(o, p.reg, p.disp, ty, bits);
+                    load_place(o, p, ty, bits);
                     convert_rax(o, ty, as);
                     a.kind = A_REG;
                     a.reg = RAX;
                 } else a.type = ty;
                 a.wide = false;
                 reg = is_float(as) ? XMM : RAX;
+                direct = p.kind != A_ADDR && !needs_code(ty, as) && !needs_code(as, ty) && basic_size_of(ty) >= 4 && (is_float(as) || (op != '/' && op != '%'));
+                if (direct) reg = p.kind == A_XMM ? XMM + p.reg : p.reg;
             } else a = arg_of(o, l, s, R10);
             if (IS_PTR(ty)) {
                 if (!assigns && IS_PTR(b_ty)) { Arg other = a; a = b; b = other; reg = RAX; } // number + pointer
@@ -721,6 +752,7 @@ static void emit_node(Out *o, uint t) {
                 bn(o, 0xf9f7489948UL, 5); // cqo; idiv rcx
             }
             if (!assigns) { cut(o, reg, ty); in_reg = true; break; }
+            if (direct) { if (!(flags & F_UNUSED)) fetch(o, RAX, p); break; }
             if (reg == XMM && (flags & F_UNUSED) && !needs_code(as, ty)) {
                 Arg v = {A_XMM, 0, 0, as, false, 0};
                 store_arg(o, p, v, ty);
@@ -729,7 +761,7 @@ static void emit_node(Out *o, uint t) {
             if (reg == XMM) xmm_to(o, RAX, 0);
             cut(o, RAX, as);
             convert_rax(o, as, ty);
-            store_part(o, p.reg, p.disp, ty, bits);
+            store_place(o, p, ty, bits);
             break;
         }
         case N_ASSIGN: {
@@ -746,7 +778,7 @@ static void emit_node(Out *o, uint t) {
                 if (!(flags & F_UNUSED)) { to = object_arg(o, l, s, R8); fetch(o, RAX, to); }
                 break;
             }
-            if (bits || spare_bits(ty) || !(flags & F_UNUSED)) { fetch(o, RAX, v); store_part(o, to.reg, to.disp, ty, bits); }
+            if (bits || spare_bits(ty) || !(flags & F_UNUSED)) { fetch(o, RAX, v); store_place(o, to, ty, bits); }
             else store_arg(o, to, v, ty);
             break;
         }
@@ -794,10 +826,19 @@ static void emit_node(Out *o, uint t) {
 
 inline bool returns_zero(constant Ctx *c, uint f) { return c->fn_dcl[f] == c->link[L_MAIN]; }
 
+// Saves or restores the registers that function f uses: slots from the first on, variables from the last on.
+static void preserve(Out *o, uint f, bool restore) {
+    constant Ctx *c = o->c;
+    uint slots = min(c->fn_slots[f], 7u), spills = c->fn_slots[f] - slots, below = SAVED + c->fn_locals[f] + c->fn_temps[f] + 8 * spills;
+    for (uint i = 0; i < 7; i++) if (i < slots || i >= 7 - c->fn_gprs[f]) mem(o, 1, restore ? 0x8b : 0x89, slot_reg[i], RBP, -8 * (i + 1));
+    for (uint i = 0; i < c->fn_xmms[f]; i++) mem(o, 0, restore ? 0x0f10 : 0x0f11, 6 + i, RBP, -(below + 16 * (i + 1))); // movups
+}
+inline bool is_variadic(constant Ctx *c, uint type) { uint e = c->match[type]; return c->kind[e - 1] == T_ELLIPSIS; }
+
 static void prologue(Out *o, uint f) {
     constant Ctx *c = o->c;
     uint spills = c->fn_slots[f] > 7 ? c->fn_slots[f] - 7 : 0;
-    uint size = SAVED + c->fn_locals[f] + c->fn_temps[f] + 8 * spills + 8 * max(c->fn_args[f], 4u);
+    uint size = SAVED + c->fn_locals[f] + c->fn_temps[f] + 8 * spills + 16 * c->fn_xmms[f] + 8 * max(c->fn_args[f], 4u);
     size = (size + 15) & ~15u;
     b1(o, 0x55);       // push rbp
     b3(o, 0xe58948);   // mov rbp, rsp
@@ -810,21 +851,32 @@ static void prologue(Out *o, uint f) {
         size %= 4096;
     }
     b3(o, 0xec8148); b4(o, size); // sub rsp, size
-    for (uint i = 0; i < min(c->fn_slots[f], 7u); i++) mem(o, 1, 0x89, slot_reg[i], RBP, -8 * (i + 1));
+    preserve(o, f, false);
+    // Parameters go where they live. Those of variadic functions are all in memory as well, for va_arg.
     uint type = c->dcl_type[c->fn_dcl[f]] - TY_REC, k = by_address(c, c->ty_child[type]);
     if (k) mem(o, 1, 0x89, RCX, RBP, 16);
     Params q = params_begin(c, type);
-    uint p = params_next(c, &q);
-    for (; k < 4; k++) {
-        if (p == NONE && !q.variadic) break;
-        if (p != NONE && is_float(c->dcl_type[p])) { b1(o, 0x66); mem(o, 0, 0x0fd6, k, RBP, 16 + 8 * k); } // movq [home], xmmK
-        else mem(o, 1, 0x89, k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : R9, RBP, 16 + 8 * k);
-        if (p != NONE) p = params_next(c, &q);
+    for (;; k++) {
+        uint p = params_next(c, &q), from = k == 0 ? RCX : k == 1 ? RDX : k == 2 ? R8 : R9, home = 16 + 8 * k;
+        if (p == NONE && (!q.variadic || k >= 4)) break;
+        uint ty = p == NONE ? TY_LLONG : c->dcl_type[p], own = p == NONE ? 0 : c->dcl_reg[p];
+        if (own >= XMM) {
+            if (k < 4) xmm_copy(o, own - XMM, k);
+            else { b1(o, prefix(ty == TY_FLOAT)); mem(o, 0, 0x0f10, own - XMM, RBP, home); }
+        } else if (own) {
+            if (!is_scalar(ty)) ty = TY_ULLONG; // the address of a struct
+            uint size = basic_size_of(ty), u = is_unsigned(ty); // callers need not extend small integers
+            if (k >= 4) load(o, own, RBP, home, ty);
+            else rr(o, size == 8, size == 1 ? (u ? 0x0fb6 : 0x0fbe) : size == 2 ? (u ? 0x0fb7 : 0x0fbf) : 0x8b, own, from);
+        }
+        if (k >= 4 || (own && !is_variadic(c, type))) continue;
+        if (p != NONE && is_float(ty)) { b1(o, 0x66); mem(o, 0, 0x0fd6, k, RBP, home); } // movq [home], xmmK
+        else mem(o, 1, 0x89, from, RBP, home);
     }
 }
 static void epilogue(Out *o, uint f) {
     if (returns_zero(o->c, f)) b2(o, 0xc031); // main returns 0 by default
-    for (uint i = 0; i < min(o->c->fn_slots[f], 7u); i++) mem(o, 1, 0x8b, slot_reg[i], RBP, -8 * (i + 1));
+    preserve(o, f, true);
     b2(o, 0xc3c9); // leave; ret
 }
 
@@ -836,8 +888,10 @@ static void branch(Out *o, uint t, uint s, bool if_true, uint target) {
         uint b = strip_groups(c, t), l = c->lc[b];
         cc = condition(c->kind[b], c->conv[l] != TY_NONE ? c->conv[l] : value_type(c, l));
     } else {
-        fetch(o, RAX, arg_of(o, t, s, R10));
-        test_rax(o, value_type(c, t));
+        Arg a = arg_of(o, t, s, R10);
+        uint ty = value_type(c, t);
+        if (a.kind == A_REG && !is_float(ty)) rr(o, is_wide(ty), 0x85, a.reg, a.reg);
+        else { fetch(o, RAX, a); test_rax(o, ty); }
     }
     if (c->role[c->hi[t] + 1] == N_LAND || c->role[c->hi[t] + 1] == N_LOR) { // the value if the other side is skipped; mov keeps the flags
         load_imm(o, s < 7 ? slot_reg[s] : RAX, if_true);
@@ -854,6 +908,8 @@ static void emit_init(Out *o, uint root) {
     uint ty = c->ini_ty[root], at = object_offset(c, c->ini_own[root]) + c->ini_off[root];
     if (c->calls[strip_groups(c, root)] & CF_VAR) return; // already there
     Arg v = arg_of(o, root, c->sd[c->lo[root]], R10), to = {A_ADDR, RBP, at, ty, false, 0};
+    uint own = c->ini_own[root] & SYM_STR ? 0 : c->dcl_reg[c->ini_own[root]];
+    if (own) { to.kind = own >= XMM ? A_XMM : A_REG; to.reg = own & 31; }
     if (is_scalar(ty) && !c->ini_bits[root]) { store_arg(o, to, v, ty); return; }
     fetch(o, RAX, v);
     if (is_scalar(ty)) { store_part(o, RBP, at, ty, c->ini_bits[root]); return; }
@@ -1064,14 +1120,21 @@ PASS(slot_delta, S_TOK) {
 
 // ---- What happens to local variables, and calls ------------------------------
 
-#define V_WRITTEN 1 // after its initialisation
-#define V_ESCAPES 2 // its address is taken, so others may read or write it
-
-PASS(var_clear, S_DCL) { c->dcl_var[i] = 0; }
+PASS(var_clear, S_DCL) { c->dcl_var[i] = c->dcl_reg[i] = c->dcl_weight[i] = c->dcl_fun[i] = 0; }
+// Counts the loops around each token.
+PASS(loop_clear, S_TOK) { c->t0[i] = 0; }
+PASS(loop_marks, S_TOK) {
+    uint k = c->kind[i];
+    if (c->nocode[i] || (k != K_FOR && k != K_DO && !(k == K_WHILE && jumps_back(c, i)))) return;
+    atomic_inc(ATOMIC(c->t0[i]));
+    atomic_dec(ATOMIC(c->t0[c->st_end[i] + 1]));
+}
 PASS(var_uses, S_TOK) {
     if (c->nocode[i] || c->role[i] != N_ID || c->kind[i] == K_VA) return;
     uint d = c->use[i], t = i, p = c->parent[t], flag = 0;
     if (c->dcl_kind[d] != D_VAR && c->dcl_kind[d] != D_PARAM) return;
+    atomic_add(ATOMIC(c->dcl_weight[d]), 1u << 3 * min(c->nest[i], 4u));
+    atomic_max(ATOMIC(c->dcl_fun[d]), c->fn[i]);
     // Up to the largest part of an expression that is still within the variable.
     while (p != NONE && (c->role[p] == N_GROUP || c->role[p] == N_DOT || (c->role[p] == N_INDEX && c->lc[p] == t && rec_kind(c, c->ty[t]) == R_ARRAY))) { t = p; p = c->parent[t]; }
     uint r = p == NONE ? N_NONE : c->role[p];
@@ -1091,6 +1154,18 @@ static uint private_var(constant Ctx *c, uint t) {
         return mine && !(c->dcl_var[d] & V_ESCAPES) ? d : NONE;
     }
 }
+// Which variables may live in a register? Structs passed by address do so as their address.
+PASS(var_class, S_DCL) {
+    uint k = c->dcl_kind[i], ty = c->dcl_type[i], e = c->dcl_end[i];
+    if ((k != D_VAR && k != D_PARAM) || has_storage(c, i) || !c->dcl_fun[i]) return;
+    bool address = k == D_PARAM && by_address(c, ty);
+    if (!address) {
+        if (!is_scalar(ty) || is_bitint(ty) || (c->dcl_var[i] & V_ESCAPES)) return;
+        if ((c->dcl_qual[i] & 2) || (!IS_PTR(ty) && (decl_flags(c, i) & DF_VOLATILE))) return;
+        if (c->kind[e] == '=' && c->kind[e + 1] == '{') return; // cleared in memory first
+    }
+    c->dcl_var[i] |= V_REG;
+}
 inline uint called_type(constant Ctx *c, uint call) { return TY_ID(value_type(c, strip_groups(c, c->lc[call]))) - TY_REC; }
 
 // Does argument t need a copy? Not if the function leaves its parameter alone, and nothing it calls can change the original.
@@ -1107,7 +1182,7 @@ static bool needs_copy(constant Ctx *c, uint t) {
     if (def == NONE) return true;
     Params q = params_begin(c, c->dcl_type[def] - TY_REC);
     for (uint d = params_next(c, &q); d != NONE; d = params_next(c, &q), n++)
-        if (n == at) return c->dcl_var[d] != 0;
+        if (n == at) return c->dcl_var[d] & (V_WRITTEN | V_ESCAPES);
     return true;
 }
 PASS(call_facts, S_TOK) {
@@ -1184,6 +1259,14 @@ PASS(places, S_TOK) {
             c->pl_dcl[i] = d;
             break;
         }
+        uint ptr = r == N_ARROW ? strip_groups(c, l) : r == N_DEREF ? strip_groups(c, x) : r == N_INDEX && IS_PTR(c->ty[l]) && is_imm(c, x) ? strip_groups(c, l) : NONE;
+        if (r == N_ID && c->kind[t] != K_VA && c->dcl_kind[d] == D_PARAM) ptr = t; // a struct passed by address
+        if (ptr != NONE && c->role[ptr] == N_ID && c->kind[ptr] != K_VA && (c->dcl_var[c->use[ptr]] & V_REG) && (ptr == t || IS_PTR(c->dcl_type[c->use[ptr]]))) {
+            c->pl_kind[i] = PL_PTR;
+            c->pl_dcl[i] = c->use[ptr];
+            off += r == N_ARROW ? c->dcl_off[c->use[t + 1]] : r == N_INDEX ? (uint)c->cval[x] * size_of(c, c->ty[t]) : 0;
+            break;
+        }
         if (r == N_DOT || r == N_ARROW) off += c->dcl_off[c->use[t + 1]];
         if (r == N_DOT) { t = strip_groups(c, l); continue; }
         if (r == N_INDEX && rec_kind(c, c->ty[l]) == R_ARRAY && is_imm(c, x)) {
@@ -1210,6 +1293,7 @@ static bool is_taken(constant Ctx *c, uint t, bool number, bool late) {
     uint r = c->role[p], end = c->hi[p];
     switch (r) {
         case N_DOT: return !number;
+        case N_ARROW: case N_DEREF: return !number && c->pl_kind[p] == PL_PTR;
         case N_COND: case N_LAND: case N_LOR: return c->lc[p] == t;
         case N_CALL: if (c->rc[p] != t) return false; break;
         case N_ARG:
@@ -1231,7 +1315,8 @@ static bool folds(constant Ctx *c, uint t) {
         if (reads && (bits_of(c, b) || spare_bits(c->ty[b]))) return false;
         if (needs_code(have, to) && !(reads && is_int(have) && !is_bitint(have) && !is_bitint(to) && is_wide(to))) return false;
     }
-    return is_taken(c, t, number, reads);
+    // Nothing but code that names it can change a variable that may be in a register, and C forbids that in between.
+    return is_taken(c, t, number, reads && !(c->pl_kind[q] == PL_VAR && (c->dcl_var[c->pl_dcl[q]] & V_REG)));
 }
 inline bool returns(constant Ctx *c, uint t) { return c->lo[t] && c->kind[c->lo[t] - 1] == K_RETURN; } // is t, an entire expression, a return value?
 PASS(fold_nodes, S_TOK) {
@@ -1265,6 +1350,22 @@ PASS(frame_needs, S_TOK) {
     uint f = c->fn[i] - 1;
     if (!(c->fold[i] & (F_GONE | F_XMM)) && !direct_call(c, i)) atomic_max(ATOMIC(c->fn_slots[f]), c->sd[c->lo[i]] + 1);
     if (c->role[i] == N_CALL) atomic_max(ATOMIC(c->fn_args[f]), c->aux[i] + by_address(c, c->ty[i]));
+}
+
+// Gives the registers that slots leave free to the variables that are used most. Every round each function picks one of each kind.
+PASS(pick_clear, S_FUNC) {
+    c->fn_best[i] = c->fn_bestx[i] = ~0UL;
+    if (!arg) c->fn_gprs[i] = c->fn_xmms[i] = 0;
+}
+PASS(pick_vote, S_DCL) {
+    if (!(c->dcl_var[i] & V_REG) || c->dcl_reg[i] || c->dcl_weight[i] < 3) return; // saving the register costs two instructions
+    uint f = c->dcl_fun[i] - 1;
+    atom_min((volatile global ulong *)(is_float(c->dcl_type[i]) ? &c->fn_bestx[f] : &c->fn_best[f]), (ulong)~c->dcl_weight[i] << 32 | i);
+}
+PASS(pick_take, S_FUNC) {
+    ulong best = c->fn_best[i], bestx = c->fn_bestx[i];
+    if (best != ~0UL && c->fn_gprs[i] + c->fn_slots[i] < 7) c->dcl_reg[(uint)best] = slot_reg[6 - c->fn_gprs[i]++];
+    if (bestx != ~0UL && c->fn_xmms[i] < 8) c->dcl_reg[(uint)bestx] = XMM + 6 + c->fn_xmms[i]++;
 }
 
 // arg 0 measures each token's code into t0; arg 1 writes it.

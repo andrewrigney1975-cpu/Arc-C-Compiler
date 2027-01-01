@@ -432,7 +432,7 @@ finds something, everything is kept. This made the example `cube.exe` a third sm
 
 Pareas's register allocator walked each function sequentially and dominated its backend time. V1 avoids that step:
 
-- Every local variable lives in the stack frame.
+- Every local variable has a place in the stack frame, and the most used ones live in registers instead (below).
 - Every expression temporary gets a slot number: a left child takes its parent's slot, a right child takes the next one.
 - Slots 0 to 6 are `rbx rsi rdi r12 r13 r14 r15`. Higher slots are stack locations.
 - `rax rcx rdx r8-r11` are scratch registers within one instruction pattern.
@@ -454,6 +454,11 @@ the variable it initialises or is assigned to, if no argument mentions that vari
 
 **Floating point.** A floating-point temporary in slots 0 to 3 is in `xmm2` to `xmm5` instead, if nothing between it and its user has a side effect. Calls
 may overwrite these registers, so the others stay in their slots as raw bits, and functions have no more registers to save.
+
+**Variables in registers.** Numbers and pointers whose address is never taken, and which are not `volatile`, may live in a register, as may the addresses of
+structs passed by address. Each use counts 8 times as much for every loop around it. Slots take the preserved integer registers from the first on, and
+variables get what is left from the last on, plus `xmm6` to `xmm13`. In each of 8 rounds (`pick_...`) every function gives one register of each kind to its most used
+variable that has none. Each keeps its register for the whole function, so there is no analysis of lifetimes. Folding is decided before this, and does not depend on it.
 
 ### 9.2 Emission
 

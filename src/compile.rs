@@ -728,6 +728,9 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
 /// Rounds that look for what main reaches. Must match kernels/gen.cl.
 const LIVE_ROUNDS: u32 = 64;
 
+/// Every round each function gives one integer and one floating-point register to a variable.
+const REGISTER_ROUNDS: u32 = 8;
+
 fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "live_clear", 0)?;
     p.pass(TOK, "ref_flag", 0)?;
@@ -747,9 +750,13 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "quiet_static", 0)?;
     p.scan(TOK, TMP, "t0", "nocode")?;
     p.pass(TOK, "quiet", 0)?;
-    p.pass(TOK, "places", 0)?;
+    p.pass(TOK, "loop_clear", 0)?;
+    p.pass(TOK, "loop_marks", 0)?;
+    p.scan(TOK, TMP, "t0", "nest")?;
     p.pass(DCL, "var_clear", 0)?;
     p.pass(TOK, "var_uses", 0)?;
+    p.pass(DCL, "var_class", 0)?;
+    p.pass(TOK, "places", 0)?;
     p.pass(TOK, "call_facts", 0)?;
     p.pass(DCL, "local_size", 0)?;
     p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
@@ -764,6 +771,11 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.scan(TOK, TMP, "t0", "eff")?;
     p.pass(TOK, "fold_nodes", 0)?;
     p.pass(TOK, "frame_needs", 0)?;
+    for round in 0..REGISTER_ROUNDS {
+        p.pass(FUNC, "pick_clear", round)?;
+        p.pass(DCL, "pick_vote", 0)?;
+        p.pass(FUNC, "pick_take", 0)?;
+    }
     checkpoint(p, true)?;
     p.pass(TOK, "gen_code", 0)?;
     p.scan(TOK, CODE, "t0", "off")?;

@@ -51,7 +51,8 @@ TOK    uint   t0 t1 t2 t3
 TOK    uint   depth match enc fn up aux aux2 st_end end_in
 TOK    uchar  bk stmt lab isdecl pk
 BRK    uint   br_tok br_key
-FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_labels fn_dcl
+FUNC   uint   func_tok fn_slots fn_args fn_locals fn_base fn_temps fn_labels fn_dcl fn_gprs fn_xmms
+FUNC   ulong  fn_best fn_bestx
 # Declarations. t2x maps a token to the DS or DCL row starting there.
 TOK    uint   t2x use ty_child ty_n
 TOK    uchar  ty_kind
@@ -86,7 +87,8 @@ REC    uchar  rec_done
 # Declarations whose type contains a typeof or auto: its record, the record that refers to it, and the levels around it
 LATE   uint   late_dcl late_rec late_at late_levels
 # Uses of functions and static variables, by what uses them. dcl_live is the round that reached a definition, or NONE
-DCL    uint   dcl_live dcl_var
+DCL    uint   dcl_live dcl_var dcl_weight dcl_fun
+DCL    uchar  dcl_reg
 REF    uint   ref_tok ref_from ref_to
 # Code generation
 TOK    uint   nocode sd off str_off tmp_off
@@ -94,5 +96,5 @@ IMP    uint   imp_slot
 TOK    uint   self_len exit_len
 # Nodes whose users read them where they are: in a variable, or where a slot points to. eff counts side effects before a token
 TOK    uchar  pl_kind fold calls
-TOK    uint   pl_dcl pl_off eff
+TOK    uint   pl_dcl pl_off eff nest
 OUT    uchar  out
