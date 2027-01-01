@@ -253,6 +253,7 @@ static bool names_type(constant Ctx *c, uint t, uint phase) {
 static uint paren_kind(constant Ctx *c, uint t, uint phase) {
     uint q = t ? c->kind[t - 1] : 0, first = t + 1, k = c->kind[first];
     if (q == K_IF || q == K_WHILE || q == K_FOR || q == K_SWITCH || q == K_STATIC_ASSERT) return P_CTRL;
+    if (q == K_GENERIC) return P_GENERIC;
     if (k == ')') return P_NONE; // a call or an empty parameter list
     if (q == ')' && c->match[t - 1] != NONE) {
         // `(*f)(int)` has parameters, `(int)(char)x` is two casts.
@@ -261,7 +262,7 @@ static uint paren_kind(constant Ctx *c, uint t, uint phase) {
         if (c->enc[t] == NONE && q == ')') return P_PARAMS;
     }
     bool type = names_type(c, first, phase) || is_storage(k);
-    if (q == T_ID && c->enc[t] == NONE) return P_PARAMS;
+    if (q == T_ID && c->enc[t] == NONE) return k == '*' || k == '(' ? P_NONE : P_PARAMS; // not in `T (*p)(int)`
     if (q == T_ID || q == ')' || (q != K_SIZEOF && is_type_word(q))) return type || k == T_ELLIPSIS ? P_PARAMS : P_NONE;
     return type ? P_TYPE : q == K_ALIGNAS ? P_CTRL : P_NONE;
 }
@@ -280,6 +281,7 @@ static bool decl_start(constant Ctx *c, uint t, uint phase, uint *flags) {
             *flags = DF_PARAM;
             return k != T_ELLIPSIS && (p == ',' || t == e + 1) && !(k == K_VOID && t == e + 1 && c->kind[t + 1] == ')');
         }
+        if (pk == P_GENERIC) { *flags = DF_ABSTRACT; return p == ',' && k != K_DEFAULT; }
         if (pk == P_TYPE) { *flags = DF_ABSTRACT; return t == e + 1; }
         if (!(pk == P_CTRL && t == e + 1 && e && c->kind[e - 1] == K_FOR)) return false;
     } else if (c->bk[e] == B_STRUCT) {
@@ -343,7 +345,9 @@ PASS(ds_walk, S_DS) {
             t = close;
             continue;
         }
-        if (is_qualifier(k) || k == K_INLINE || k == K_AUTO || k == K_REGISTER || k == K_NORETURN) {}
+        if (k == K_CONST) flags |= DF_CONST;
+        else if (k == K_VOLATILE) flags |= DF_VOLATILE;
+        else if (is_qualifier(k) || k == K_INLINE || k == K_AUTO || k == K_REGISTER || k == K_NORETURN) {}
         else if (k == K_TYPEDEF) flags |= DF_TYPEDEF;
         else if (k == K_EXTERN) flags |= DF_EXTERN;
         else if (k == K_STATIC) flags |= DF_STATIC;
@@ -382,6 +386,7 @@ PASS(ds_walk, S_DS) {
         }
         c->isdecl[t] = 1;
     }
+    if (seen == (2 | 64)) flags |= DF_SCHAR;
     if (base == NONE) base = seen || longs ? basic_type(seen, longs) : TY_NONE;
     if (base == TY_NONE) { fail(c, t, E_TYPE); return; }
     c->ds_end[i] = t;
@@ -452,31 +457,40 @@ PASS(dcl_walk, S_DCL) {
     }
     uint name = c->kind[t] == T_ID ? t : NONE, l = t, r = t;
     if (name != NONE) { c->isdecl[t] = 1; r++; }
-    uint list[24], n = 0; // constructors, innermost first; NONE is a pointer
+    uint list[24], n = 0; // constructors, innermost first; a pointer is POINTER + its qualifiers
+#define POINTER 0xfffffffc
 #define ADD(x) { if (n == 24) { fail(c, start, E_TOO_COMPLEX); return; } list[n++] = (x); }
     for (;;) {
         while (c->kind[r] == '[' || c->kind[r] == '(') {
             ADD(r)
+            if (c->kind[r] == '(' && (c->kind[r + 1] == '*' || c->kind[r + 1] == '(')) { fail(c, r + 1, E_TYPE); return; }
             c->isdecl[r] = c->isdecl[c->match[r]] = 1;
             if (c->kind[r] == '(') c->pk[r] = P_PARAMS;
             r = c->match[r] + 1;
         }
-        while (l > start && (c->kind[l - 1] == '*' || is_qualifier(c->kind[l - 1]))) if (c->kind[--l] == '*') ADD(NONE)
+        for (uint cv = 0; l > start && (c->kind[l - 1] == '*' || is_qualifier(c->kind[l - 1]));) {
+            uint k = c->kind[--l];
+            if (k == '*') { ADD(POINTER + cv) cv = 0; }
+            else cv |= k == K_CONST ? 1 : k == K_VOLATILE ? 2 : 0;
+        }
         if (l <= start || c->kind[l - 1] != '(') break;
         l--;
         r++; // its ')' is here, because everything inside has been consumed
         if (c->match[l] != r - 1) { fail(c, r - 1, E_UNEXPECTED); return; }
     }
-    uint ty = c->ds_base[d];
+    uint ty = c->ds_base[d], qual = flags / DF_CONST & 7, levels = 0;
     bool func = false;
     while (n) {
         uint x = list[--n];
         func = false;
-        if (x == NONE) {
+        if (x >= POINTER) {
             if (ty >= 15 * PTR) { fail(c, start, E_TOO_COMPLEX); return; }
             ty += PTR;
+            qual = qual << Q_LEVEL | (x - POINTER);
+            levels++;
         } else {
             func = c->kind[x] == '(';
+            if (func) { qual <<= Q_LEVEL; levels++; }
             c->ty_kind[x] = func ? R_FUNC : R_ARRAY;
             c->ty_child[x] = ty;
             ty = TY_REC + x;
@@ -484,11 +498,14 @@ PASS(dcl_walk, S_DCL) {
     }
     uint after = c->kind[r];
     bool body = after == '{' && c->bk[r] == B_FUNC, ok;
-    if (flags & (DF_PARAM | DF_ABSTRACT)) ok = after == ')' || (after == ',' && (flags & DF_PARAM));
+    if (flags & (DF_PARAM | DF_ABSTRACT)) ok = after == ((flags & DF_ABSTRACT) && c->pk[c->enc[c->ds_tok[d]]] == P_GENERIC ? ':' : ')') || (after == ',' && (flags & DF_PARAM));
     else if (flags & DF_MEMBER) ok = after == ',' || after == ';' || after == ':';
-    else ok = after == ',' || after == ';' || after == '=' || (body && func);
+    else ok = after == ',' || after == ';' || after == '=' || (body && func && !(flags & DF_TYPEDEF));
     if (!ok) { fail(c, r, name == NONE ? E_NAME : E_UNEXPECTED); return; }
     if (name == NONE && !(flags & (DF_PARAM | DF_ABSTRACT)) && !((flags & DF_MEMBER) && (after == ':' || t == r && after == ';' && start == t))) { fail(c, r, E_NAME); return; }
+    if (after == ':' && (flags & DF_ABSTRACT)) c->lab[r] = 1;
+    c->t_data[i] = qual; // without what a typedef adds `levels` further in
+    c->t_bss[i] = levels;
     c->dcl_name[i] = name;
     c->dcl_type[i] = ty;
     c->dcl_end[i] = r;
@@ -623,7 +640,19 @@ PASS(canon_records, S_TOK) {
     uint k = c->ty_kind[i];
     if (k == R_ARRAY || k == R_FUNC) c->ty_child[i] = canon(c, c->ty_child[i]);
 }
+static uint all_qualifiers(constant Ctx *c, uint d) {
+    uint q = 0, levels = 0;
+    while (c->dcl_ds[d] != NONE) {
+        q |= q_shift(c->t_data[d], levels);
+        levels += c->t_bss[d];
+        uint ref = c->ds_ref[c->dcl_ds[d]];
+        if (ref == NONE || c->ty_kind[ref] != R_ALIAS) break;
+        d = c->ty_child[ref];
+    }
+    return q;
+}
 PASS(canon_dcls, S_DCL) {
+    uint qual = all_qualifiers(c, i);
     uint t = canon(c, c->dcl_type[i]);
     if (c->dcl_kind[i] == D_PARAM) {
         uint k = rec_kind(c, t);
@@ -633,8 +662,10 @@ PASS(canon_dcls, S_DCL) {
             t = c->ty_child[rec] + PTR;
         }
         else if (k == R_FUNC) t += PTR;
+        if (k == R_ARRAY || k == R_FUNC) qual <<= Q_LEVEL;
     } else if (c->dcl_kind[i] == D_VAR && rec_kind(c, t) == R_FUNC) c->dcl_kind[i] = D_FUNC; // via a typedef
     c->dcl_type[i] = t;
+    c->dcl_qual[i] = qual;
 }
 
 // ---- Linkage -----------------------------------------------------------------

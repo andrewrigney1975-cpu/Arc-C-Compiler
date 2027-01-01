@@ -64,6 +64,7 @@ static bool ready(constant Ctx *c, uint lo, uint hi, uint self, uint round) {
     for (uint p = lo; p <= hi; p++) {
         uint d = c->use[p];
         if (c->kind[p] == '(' && c->pk[p] == P_TYPE && pending(c, c->dcl_type[literal_dcl(c, p)], through, round)) return false;
+        if (c->kind[p] == ',' && c->pk[c->enc[p]] == P_GENERIC && c->kind[p + 1] != K_DEFAULT && pending(c, c->dcl_type[literal_dcl(c, p)], true, round)) return false;
         if (d == NONE) continue;
         if (c->dcl_kind[d] == D_ENUMC) {
             uint when = c->dcl_size[d];

@@ -210,12 +210,12 @@ GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global co
 // Which slot a colliding name gets depends on timing, so IDs may be compared
 // for equality but must never influence output.
 
-constant char keyword_list[43][15] = {
+constant char keyword_list[44][15] = {
     "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
     "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
     "while", "_Bool", "_Complex", "_Imaginary",
-    "_Static_assert", "_Alignas", "_Alignof", "_Noreturn", // from C11 on
+    "_Static_assert", "_Alignas", "_Alignof", "_Noreturn", "_Generic", // from C11 on
     "true", "false", // from C23 on
 };
 // Other spellings, all from C23 on.
@@ -258,7 +258,7 @@ GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, globa
     if (s >= COUNT(st, S_NAME)) return;
     uint t = name_tok[s], found = T_ID;
     if (t == NONE) return;
-    uint std = link[L_STD], known = std == STD_C23 ? 43 : std ? 41 : 37;
+    uint std = link[L_STD], known = std == STD_C23 ? 44 : std ? 42 : 37;
     if (len[t] <= 14) {
         for (uint k = 0; k < known; k++) if (text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
         for (uint k = 0; k < 5 && std == STD_C23; k++) if (text_is(src, pos[t], len[t], keyword_names[k].name)) found = keyword_names[k].kind;

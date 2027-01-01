@@ -44,8 +44,8 @@ enum {
     K_SIGNED = KW(23), K_SIZEOF = KW(24), K_STATIC = KW(25), K_STRUCT = KW(26), K_SWITCH = KW(27),
     K_TYPEDEF = KW(28), K_UNION = KW(29), K_UNSIGNED = KW(30), K_VOID = KW(31), K_VOLATILE = KW(32),
     K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
-    K_STATIC_ASSERT = KW(37), K_ALIGNAS = KW(38), K_ALIGNOF = KW(39), K_NORETURN = KW(40), K_TRUE = KW(41), K_FALSE = KW(42),
-    K_VA = KW(43), // the address of a function's first variable argument, for <stdarg.h>
+    K_STATIC_ASSERT = KW(37), K_ALIGNAS = KW(38), K_ALIGNOF = KW(39), K_NORETURN = KW(40), K_GENERIC = KW(41), K_TRUE = KW(42), K_FALSE = KW(43),
+    K_VA = KW(44), // the address of a function's first variable argument, for <stdarg.h>
 };
 
 // Words of the `link` table.
@@ -200,7 +200,7 @@ inline Mins token_mins(constant Ctx *c, global const uint *key) {
 // Brace kinds (bk)
 enum { B_NONE, B_BLOCK, B_FUNC, B_STRUCT, B_ENUM, B_INIT };
 // Parenthesis kinds (pk)
-enum { P_NONE, P_CTRL, P_TYPE, P_PARAMS, P_GROUP, P_DECL };
+enum { P_NONE, P_CTRL, P_TYPE, P_PARAMS, P_GROUP, P_DECL, P_GENERIC };
 
 inline bool is_open(uint k) { return k == '(' || k == '[' || k == '{'; }
 inline bool is_close(uint k) { return k == ')' || k == ']' || k == '}'; }
@@ -291,6 +291,13 @@ inline uint pointee(constant Ctx *c, uint t) {
     return rec_kind(c, t) == R_ARRAY ? c->ty_child[t - TY_REC] : TY_NONE;
 }
 
+// Only _Generic can tell some types apart, so their words leave it out: const, volatile, and
+// `signed` on char. Another word has 3 bits for each level, outermost lowest: a pointer, then
+// what it points to; a function, then what it returns. An array counts as its element.
+#define Q_CV 3
+#define Q_LEVEL 3
+inline uint q_shift(uint q, uint levels) { return levels * Q_LEVEL < 32 ? q << levels * Q_LEVEL : 0; }
+
 // ---- Declarations ------------------------------------------------------------
 
 // ds_flags
@@ -302,6 +309,9 @@ inline uint pointee(constant Ctx *c, uint t) {
 #define DF_MEMBER 32
 #define DF_ABSTRACT 64 // type name in a cast or sizeof
 #define DF_ALIGNED 128 // has _Alignas
+#define DF_CONST 256 // these three are in the order of the Q_ bits
+#define DF_VOLATILE 512
+#define DF_SCHAR 1024 // `signed char`, which otherwise equals char
 enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT, D_TAG }; // dcl_kind
 
 #define TAG 0x80000000u // added to a name to look among struct, union and enum tags
@@ -377,7 +387,7 @@ static uint params_next(constant Ctx *c, Params *q) {
 
 enum { // role
     N_NONE, N_SEP,
-    N_ID, N_NUM, N_STR, N_CHR, N_SIZEOF_TYPE, N_GROUP, N_LITERAL,
+    N_ID, N_NUM, N_STR, N_CHR, N_SIZEOF_TYPE, N_GROUP, N_GENERIC, N_LITERAL, // typing turns N_GENERIC into N_GROUP
     N_CAST, N_SIZEOF, N_NEG, N_PLUS, N_NOT, N_LNOT, N_DEREF, N_ADDR, N_PREINC, N_PREDEC,
     N_CALL, N_INDEX, N_DOT, N_ARROW, N_POSTINC, N_POSTDEC,
     N_BINARY, N_ASSIGN, N_OPASSIGN, N_LAND, N_LOR, N_COND, N_COLON, N_COMMA, N_ARG,
@@ -398,13 +408,13 @@ static uint innermost(constant Ctx *c, uint p) {
         while (p && c->kind[p - 1] == T_STR) p--;
         return c->role[p] == N_STR ? p : NONE;
     }
-    if (is_atom(r) && r != N_GROUP && r != N_LITERAL && r != N_SIZEOF_TYPE) return p;
+    if (is_atom(r) && r != N_GROUP && r != N_GENERIC && r != N_LITERAL && r != N_SIZEOF_TYPE) return p;
     if (r == N_POSTINC || r == N_POSTDEC) return p;
     uint k = c->kind[p];
     if (k == T_ID && p && (c->role[p - 1] == N_DOT || c->role[p - 1] == N_ARROW)) return p - 1;
     if (is_close(k)) {
         uint m = c->match[p], q = c->role[m];
-        if (q == N_GROUP || q == N_CALL || q == N_INDEX) return m;
+        if (q == N_GROUP || q == N_GENERIC || q == N_CALL || q == N_INDEX) return m;
         if (k == ')' && m && c->role[m - 1] == N_SIZEOF_TYPE) return m - 1;
         if (k == '}' && c->kind[m - 1] == ')' && c->role[c->match[m - 1]] == N_LITERAL) return c->match[m - 1];
     }

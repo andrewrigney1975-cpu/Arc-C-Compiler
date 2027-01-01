@@ -56,6 +56,8 @@
     X(E_PACK_DEPTH, "#pragma pack(push) is nested too deeply at '%'") \
     X(E_ASSERT, "static assertion failed") \
     X(E_ASSERT_TEXT, "static assertion failed: %") \
+    X(E_GENERIC, "no association in _Generic matches the type of '%'") \
+    X(E_GENERIC_TWICE, "two associations in _Generic match the type of '%'") \
     X(E_ALIGN, "invalid alignment for '%'") \
     X(E_PRAGMA, "#pragma pack inside '%' is not supported yet")
 #define X(code, text) code,

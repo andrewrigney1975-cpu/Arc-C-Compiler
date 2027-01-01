@@ -95,7 +95,8 @@ static bool take_address(constant Ctx *c, uint t) {
     return false;
 }
 
-static bool null_constant(constant Ctx *c, uint t) { return is_num(c, t) && c->cval[t] == 0 && is_int(c->ty[t]); }
+// 0 or `(void *)0`
+static bool null_constant(constant Ctx *c, uint t) { return is_num(c, t) && c->cval[t] == 0 && (is_int(c->ty[t]) || (c->ty[t] == PTR + TY_VOID && !c->qual[t])); }
 
 // Requests that t's value be converted to `to`.
 static void convert(constant Ctx *c, uint t, uint to, uint at) {
@@ -156,8 +157,99 @@ static void type_call(constant Ctx *c, uint t) {
     if (!open && params_next(c, &q) != NONE) fail(c, c->match[t], E_FEW_ARGS);
 }
 
+// ---- _Generic ----------------------------------------------------------------
+
+// Qualifiers of t's value: those of the value itself are gone, and arrays become pointers.
+static uint value_qual(constant Ctx *c, uint t) {
+    uint k = rec_kind(c, c->ty[t]), q = c->qual[t];
+    return k == R_ARRAY || k == R_FUNC ? q << Q_LEVEL : q & ~Q_CV;
+}
+
+// Are two types compatible? Parameters still to be compared wait on a stack.
+static bool same_type(constant Ctx *c, uint a, uint qa, uint b, uint qb) {
+    uint wait[16][4], n = 0;
+    for (;;) {
+        if (qa != qb) return false;
+        while (a != b) {
+            if (a / PTR != b / PTR) return false;
+            a = TY_ID(a);
+            b = TY_ID(b);
+            uint k = rec_kind(c, a);
+            if ((k != R_ARRAY && k != R_FUNC) || rec_kind(c, b) != k) return false;
+            a -= TY_REC;
+            b -= TY_REC;
+            if (k == R_ARRAY && c->ty_n[a] != c->ty_n[b] && c->ty_n[a] != UNKNOWN && c->ty_n[b] != UNKNOWN) return false;
+            if (k == R_FUNC) {
+                Params p = params_begin(c, a), q = params_begin(c, b);
+                while (!p.unprototyped && !q.unprototyped) {
+                    uint x = params_next(c, &p), y = params_next(c, &q);
+                    if ((x == NONE) != (y == NONE) || p.variadic != q.variadic) return false;
+                    if (x == NONE) break;
+                    if (n == 16) return false;
+                    wait[n][0] = c->dcl_type[x];
+                    wait[n][1] = c->dcl_qual[x] & ~Q_CV;
+                    wait[n][2] = c->dcl_type[y];
+                    wait[n++][3] = c->dcl_qual[y] & ~Q_CV;
+                }
+            }
+            a = c->ty_child[a];
+            b = c->ty_child[b];
+        }
+        if (!n--) return true;
+        a = wait[n][0];
+        qa = wait[n][1];
+        b = wait[n][2];
+        qb = wait[n][3];
+    }
+}
+
+// The ',' or ')' after the part of a _Generic that starts at p.
+static uint part_end(constant Ctx *c, uint p) {
+    for (;; p++) {
+        uint k = c->kind[p];
+        if (k == ',' || k == ';' || is_close(k) || k == T_EOF) return p;
+        if (is_open(k)) p = c->match[p];
+    }
+}
+
+// Chooses an expression of the _Generic whose '(' is t, which then is no more than a pair of
+// parentheses around that. Everything in it is typed already.
+static bool choose(constant Ctx *c, uint t) {
+    uint close = c->match[t], p = part_end(c, t + 1), root = c->eroot[p], other = NONE, pick = NONE;
+    if (root == NONE || p == close) { fail(c, p, E_EXPR); return false; }
+    uint from = c->ty[root], k = rec_kind(c, from), q = value_qual(c, root);
+    if (from == TY_NONE) return false;
+    if (k == R_ARRAY) from = c->ty_child[from - TY_REC] + PTR;
+    else if (k == R_FUNC) from += PTR;
+    while (p != close) {
+        uint at = p + 1, d = c->kind[at] == K_DEFAULT ? NONE : c->dcl_type[c->t2x[c->ds_end[c->t2x[at]]]];
+        uint row = d == NONE ? NONE : c->t2x[c->ds_end[c->t2x[at]]], colon = d == NONE ? at + 1 : c->dcl_end[row];
+        p = part_end(c, colon + 1);
+        uint value = c->eroot[p];
+        if (value == NONE || (p != close && c->kind[p] != ',')) { fail(c, p, E_EXPR); return false; }
+        if (d == NONE) {
+            if (other != NONE) { fail(c, at, E_UNEXPECTED); return false; }
+            other = value;
+        } else if (same_type(c, from, q, d, c->dcl_qual[row])) {
+            if (pick != NONE) { fail(c, c->lo[root], E_GENERIC_TWICE); return false; }
+            pick = value;
+        }
+    }
+    if (pick == NONE) pick = other;
+    if (pick == NONE) { fail(c, c->lo[root], E_GENERIC); return false; }
+    for (uint i = t + 1; i < close; i++) { // names in the other parts need no definition
+        if (i == c->lo[pick]) i = c->hi[pick];
+        else c->use[i] = NONE;
+    }
+    c->role[t] = N_GROUP;
+    c->rc[t] = pick;
+    c->parent[pick] = t;
+    return true;
+}
+
 // Types one node whose children are already typed.
 static void type_node(constant Ctx *c, uint t) {
+    if (c->role[t] == N_GENERIC && !choose(c, t)) return;
     uint r = c->role[t], k = c->kind[t], l = c->lc[t], x = c->rc[t];
     // Every operand must exist. Earlier passes should have made sure of that.
     bool left = is_infix(r) || is_postfix(r), right = is_infix(r) || is_prefix(r) || r == N_GROUP || r == N_INDEX;
@@ -189,6 +281,7 @@ static void type_node(constant Ctx *c, uint t) {
                 return;
             }
             uint ty = c->dcl_type[d];
+            c->qual[t] = c->dcl_qual[d];
             if (c->dcl_def[d] != NONE && rec_kind(c, ty) == R_ARRAY && size_of(c, ty) == UNKNOWN) ty = c->dcl_type[c->dcl_def[d]];
             c->ty[t] = ty;
             c->ld[t] = is_scalar(ty);
@@ -207,7 +300,8 @@ static void type_node(constant Ctx *c, uint t) {
             return;
         }
         case N_LITERAL: {
-            uint ty = c->dcl_type[c->t2x[c->ds_end[c->t2x[t + 1]]]];
+            uint row = c->t2x[c->ds_end[c->t2x[t + 1]]], ty = c->dcl_type[row];
+            c->qual[t] = c->dcl_qual[row];
             c->ty[t] = ty;
             c->ld[t] = is_scalar(ty);
             if (size_of(c, ty) == UNKNOWN) fail(c, t + 1, E_INCOMPLETE);
@@ -215,12 +309,14 @@ static void type_node(constant Ctx *c, uint t) {
         }
         case N_GROUP:
             c->ty[t] = c->ty[x];
+            c->qual[t] = c->qual[x];
             c->cst[t] = c->cst[x];
             c->cval[t] = c->cval[x];
             c->csym[t] = c->csym[x];
             return;
         case N_CAST: {
-            uint to = c->dcl_type[c->t2x[c->ds_end[c->t2x[t + 1]]]];
+            uint row = c->t2x[c->ds_end[c->t2x[t + 1]]], to = c->dcl_type[row];
+            c->qual[t] = c->dcl_qual[row] & ~Q_CV;
             bool ok = to == TY_VOID || (is_scalar(b) && is_scalar(to) && !(is_float(b) && IS_PTR(to)) && !(IS_PTR(b) && is_float(to)));
             if (!ok) { fail(c, t, E_CONVERT); return; }
             c->ty[t] = to;
@@ -253,12 +349,14 @@ static void type_node(constant Ctx *c, uint t) {
         case N_DEREF:
             if (!IS_PTR(b) || b == PTR + TY_VOID) break;
             c->ty[t] = b - PTR;
+            c->qual[t] = value_qual(c, x) >> Q_LEVEL;
             c->ld[t] = is_scalar(b - PTR);
             if (known_addr(c, x)) set_place(c, t, sym_of(c, x), c->cval[x]);
             return;
         case N_ADDR:
             if (bits_of(c, x) || !take_address(c, x)) { fail(c, t, E_LVALUE); return; }
             c->ty[t] = c->ty[x] + PTR;
+            c->qual[t] = c->qual[x] << Q_LEVEL;
             if (c->cst[x] >= C_ADDR) set_addr(c, t, C_ADDR, c->csym[x], c->cval[x]);
             return;
         case N_PREINC: case N_PREDEC: case N_POSTINC: case N_POSTDEC: {
@@ -266,6 +364,7 @@ static void type_node(constant Ctx *c, uint t) {
             if (!is_scalar(ty) || ty == PTR + TY_VOID) break;
             if (!take_address(c, o) || rec_kind(c, c->ty[o])) { fail(c, t, E_LVALUE); return; }
             c->ty[t] = ty;
+            c->qual[t] = c->qual[o] & ~Q_CV;
             return;
         }
         case N_DOT: case N_ARROW: {
@@ -276,17 +375,22 @@ static void type_node(constant Ctx *c, uint t) {
             if (d == NONE) { fail(c, t + 1, E_MEMBER); return; }
             c->use[t + 1] = d;
             c->ty[t] = c->dcl_type[d];
+            c->qual[t] = c->dcl_qual[d] | ((r == N_DOT ? c->qual[l] : value_qual(c, l) >> Q_LEVEL) & Q_CV);
             c->ld[t] = is_scalar(c->ty[t]);
             if (r == N_DOT ? c->cst[l] == C_PLACE : known_addr(c, l)) set_place(c, t, r == N_DOT ? c->csym[l] : sym_of(c, l), c->cval[l] + c->dcl_off[d]);
             return;
         }
-        case N_CALL: type_call(c, t); return;
+        case N_CALL:
+            type_call(c, t);
+            c->qual[t] = value_qual(c, l) >> 2 * Q_LEVEL & ~Q_CV;
+            return;
         case N_INDEX: {
             uint base = IS_PTR(a) ? a : b, index = IS_PTR(a) ? b : a;
             if (!IS_PTR(base) || !is_int(index) || base == PTR + TY_VOID) break;
             convert(c, IS_PTR(a) ? x : l, is_unsigned(index) && basic_size(index) == 8 ? TY_ULLONG : TY_LLONG, t);
             if (size_of(c, base - PTR) == UNKNOWN) break;
             c->ty[t] = base - PTR;
+            c->qual[t] = value_qual(c, IS_PTR(a) ? l : x) >> Q_LEVEL;
             c->ld[t] = is_scalar(base - PTR);
             uint at = IS_PTR(a) ? l : x, by = IS_PTR(a) ? x : l;
             if (known_addr(c, at) && is_num(c, by)) set_place(c, t, sym_of(c, at), c->cval[at] + c->cval[by] * size_of(c, base - PTR));
@@ -311,6 +415,7 @@ static void type_node(constant Ctx *c, uint t) {
                 if (!is_int(other) || (k != '+' && (k != '-' || !IS_PTR(a))) || size_of(c, p - PTR) == UNKNOWN) break;
                 convert(c, IS_PTR(a) ? x : l, is_unsigned(other) && basic_size(other) == 8 ? TY_ULLONG : TY_LLONG, t);
                 c->ty[t] = p;
+                c->qual[t] = value_qual(c, IS_PTR(a) ? l : x);
                 uint at = IS_PTR(a) ? l : x, by = IS_PTR(a) ? x : l;
                 if (known_addr(c, at) && is_num(c, by)) {
                     ulong step = c->cval[by] * size_of(c, p - PTR);
@@ -333,6 +438,7 @@ static void type_node(constant Ctx *c, uint t) {
             if (!take_address(c, l) || rec_kind(c, c->ty[l]) == R_ARRAY || rec_kind(c, c->ty[l]) == R_FUNC) { fail(c, t, E_LVALUE); return; }
             a = c->ty[l];
             c->ty[t] = a;
+            c->qual[t] = c->qual[l] & ~Q_CV;
             if (r == N_ASSIGN) { convert(c, x, a, t); return; }
             uint op = base_operator(k);
             if (IS_PTR(a)) {
@@ -365,6 +471,9 @@ static void type_node(constant Ctx *c, uint t) {
             else if (p == q) ty = p;
             else break;
             c->ty[t] = c->ty[x] = ty;
+            // The result points to something as qualified as either side does, except for a null pointer.
+            uint qy = value_qual(c, y), qz = value_qual(c, z), cv = Q_CV << Q_LEVEL;
+            if (IS_PTR(ty)) c->qual[t] = !IS_PTR(p) || null_constant(c, y) ? qz : !IS_PTR(q) || null_constant(c, z) ? qy : ty == p ? qy | (qz & cv) : (qy | qz) & cv;
             convert(c, y, ty, t);
             convert(c, z, ty, t);
             if (is_num(c, l) && is_arith(ty)) {
@@ -373,7 +482,7 @@ static void type_node(constant Ctx *c, uint t) {
             }
             return;
         }
-        case N_COMMA: c->ty[t] = b; return;
+        case N_COMMA: c->ty[t] = b; c->qual[t] = value_qual(c, x); return;
         case N_ARG: return;
         default: fail(c, t, E_UNSUPPORTED); return;
     }
@@ -384,6 +493,7 @@ static void type_node(constant Ctx *c, uint t) {
 // compound literals hold expressions of their own, which other work-items type.
 static void type_expr(constant Ctx *c, uint root) {
     for (uint p = c->lo[root]; p <= c->hi[root]; p++) {
+        if (c->isdecl[p] && c->enc[p] != NONE && c->pk[c->enc[p]] == P_GENERIC) p = c->dcl_end[c->t2x[c->ds_end[c->t2x[p]]]]; // a type, up to its ':'
         if (c->kind[p] == '{' || (c->kind[p] == '(' && c->pk[p] == P_TYPE)) p = c->match[p];
         uint n = innermost(c, p);
         while (n != NONE && c->hi[n] == p) {

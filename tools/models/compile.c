@@ -162,6 +162,7 @@ int main(int argc, char **argv) {
             random_state = seed * 0x9e3779b97f4a7c15ull;
             for (int i = 0; i < COLUMNS; i++) memcpy(a.t[i], b.t[i], size[i]);
             if (seed) damage();
+            if (c->kind[COUNT(c->st, S_TOK) - 1] != T_EOF) continue; // the lexer always ends with one
             if (argc > 5) { show_source(); fflush(stderr); }
             run_steps(seed & 1);
             uint state = c->st[ST_STATE];

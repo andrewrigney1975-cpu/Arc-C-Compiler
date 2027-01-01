@@ -208,12 +208,19 @@ fn misplaced_tokens_are_errors() {
     for (text, want) in [
         ("int main(void) { int n = 0 for (;;) {} return n; }", "1:28: error: expected ';' before 'for'"),
         ("int a[] = {1, 2; 3}; int main(void) { return 0; }", "1:16: error: unexpected ';'"),
+        ("typedef int f(void) { return 1; } int main(void) { return 0; }", "1:21: error: unexpected '{'"),
+        ("struct s { int x; } v; int main(void) { return (&v)->; }", "1:54: error: expected a name before ';'"),
+        ("int f(int); int main(void) { int a = 1, f(2); return a; }", "1:43: error: expected a type before '2'"),
+        ("void f(*); int main(void) { return 0; }", "1:8: error: expected a type before '*'"),
         ("int f(int, ); int main(void) { return 0; }", "1:10: error: unexpected ','"),
         ("static_assert(1 == 2, \"no good\"); int main(void) { return 0; }", "1:23: error: static assertion failed: \"no good\""),
         ("static_assert(0); int main(void) { return 0; }", "1:1: error: static assertion failed"),
         ("alignas(3) int x; int main(void) { return x; }", "1:9: error: invalid alignment for '3'"),
         ("alignas(2) int x; int main(void) { return x; }", "1:16: error: invalid alignment for 'x'"),
         ("int f() { return 1; } int main(void) { return f(2); }", "1:49: error: too many arguments at '2'"),
+        ("int main(void) { return _Generic(1.0, int: 1); }", "1:34: error: no association in _Generic matches the type of '1.0'"),
+        ("int main(void) { return _Generic(1, int: 1, signed: 2); }", "1:34: error: two associations in _Generic match the type of '1'"),
+        ("int main(void) { return _Generic(1, int: ); }", "1:42: error: expected an expression before ')'"),
         ("struct t { char c; alignas(8) alignas(2 * 2) int v : 3; }; int main(void) { return 0; }", "1:50: error: invalid alignment for 'v'"),
     ] {
         let got = c.compile_with(&[src("t.c", text)], &Options { std: Std::C23, ..Default::default() }).unwrap();

@@ -2,7 +2,7 @@
 
 Run this on every new or changed kernel BEFORE it runs on the GPU: an endless loop
 there cannot be stopped, and has frozen the whole computer. The GPU is still used for
-the lexer and preprocessor; the source of the kernels after them is taken from kernels/.
+the lexer and preprocessor, so ARCCC.exe must be built from the same kernels.
 
   python tools/cpu.py ARCCC.exe [--c99|--c11] [--fuzz N] FILE.c...
 --fuzz also compiles N damaged copies of each program, which must end without a stray index.
@@ -20,6 +20,7 @@ def newest(paths): return max(map(os.path.getmtime, paths))
 def build(exe):
     """Builds the kernels as a program for the CPU, unless it is up to date."""
     out = os.path.join(WORK, "compile.exe"); kernels = glob.glob(os.path.join(ROOT, "kernels", "*"))
+    if newest(kernels) > os.path.getmtime(exe): sys.exit(f"{exe} is older than kernels/: run cargo build --release, which does not use the GPU")
     if os.path.exists(out) and newest(kernels + glob.glob(MODELS + "/*") + [__file__]) < os.path.getmtime(out): return out
     generated = [d for d in glob.glob(os.path.join(os.path.dirname(exe), "build", "arccc-*", "out", "kernels")) if os.path.exists(os.path.join(d, "imports.h"))]
     if not generated: sys.exit("run cargo build first: its generated headers are needed")

@@ -52,6 +52,7 @@ static uint role_of(constant Ctx *c, uint t) {
             if (c->lab[t]) return N_NONE;
             return p == '.' || p == T_ARROW ? N_NONE : N_ID;
         case K_VA: return N_ID;
+        case K_GENERIC: return N_NONE; // its '(' is the node
         case T_NUM: case K_TRUE: case K_FALSE: return N_NUM;
         case T_CHR: return N_CHR;
         case T_STR: return p == T_STR ? N_NONE : N_STR; // the first string owns the rest
@@ -61,6 +62,7 @@ static uint role_of(constant Ctx *c, uint t) {
         }
         case '(':
             if (c->pk[t] == P_CTRL) return N_SEP;
+            if (c->pk[t] == P_GENERIC) return N_GENERIC;
             if (c->pk[t] == P_TYPE) return c->kind[c->match[t] + 1] == '{' ? N_LITERAL : p == K_SIZEOF || p == K_ALIGNOF ? N_NONE : N_CAST;
             return after ? N_CALL : N_GROUP;
         case '[': return after ? N_INDEX : N_SEP;
@@ -79,12 +81,12 @@ static uint role_of(constant Ctx *c, uint t) {
         case T_ANDAND: return N_LAND;
         case T_OROR: return N_LOR;
         case '?': return N_COND;
-        case ':': return c->lab[t] || (e != NONE && c->bk[e] == B_STRUCT) ? N_SEP : N_COLON;
+        case ':': return c->lab[t] || p == K_DEFAULT || (e != NONE && c->bk[e] == B_STRUCT) ? N_SEP : N_COLON;
         case '=':
             if (e != NONE && (c->bk[e] == B_ENUM || (c->bk[e] == B_INIT && !after))) return N_SEP;
             return t && c->isdecl[t - 1] ? N_SEP : N_ASSIGN;
         case ',': // refined by ternary depth in ex_keys
-            if (e != NONE && c->kind[e] == '(') return e && c->kind[e - 1] == K_STATIC_ASSERT ? N_SEP : N_COMMA;
+            if (e != NONE && c->kind[e] == '(') return (e && c->kind[e - 1] == K_STATIC_ASSERT) || c->pk[e] == P_GENERIC ? N_SEP : N_COMMA;
             if (e != NONE && c->kind[e] == '[') return N_COMMA;
             return e != NONE && c->bk[e] != B_INIT && c->bk[e] != B_ENUM ? N_COMMA : N_SEP;
         case T_SHL_EQ: case T_SHR_EQ: return N_OPASSIGN;
@@ -107,6 +109,7 @@ PASS(ex_roles, S_TOK) {
     c->conv[i] = TY_NONE;
     c->ld[i] = 0;
     c->cst[i] = C_NONE;
+    c->qual[i] = 0;
     c->ini_ty[i] = NONE;
 }
 
@@ -163,14 +166,18 @@ PASS(ex_keys, S_TOK) {
 // stray `;` or keyword would send them to rows that do not exist, or round in circles.
 static uint misplaced(constant Ctx *c, uint i) {
     uint k = c->kind[i], e = c->enc[i], p = i ? c->kind[i - 1] : T_EOF, b = e == NONE ? B_NONE : c->bk[e];
+    if ((p == '.' || p == T_ARROW) && k != T_ID) return E_NAME;
+    if (p == '(' && c->pk[i - 1] == P_PARAMS && k != ')' && k != T_ELLIPSIS && c->t2x[i] == NONE && !(k == K_VOID && c->kind[i + 1] == ')')) return E_TYPE;
     bool block = b == B_BLOCK || b == B_FUNC, init = b == B_INIT, paren = e != NONE && c->kind[e] == '(';
     switch (k) {
         case K_WHILE: if (c->aux[i] != NONE && c->kind[c->aux[i]] == K_DO) return NONE; // fall through
         case K_IF: case K_ELSE: case K_FOR: case K_DO: case K_SWITCH: case K_CASE: case K_DEFAULT:
         case K_RETURN: case K_BREAK: case K_CONTINUE: case K_GOTO:
+            if (k == K_DEFAULT && paren && c->pk[e] == P_GENERIC && p == ',' && c->kind[i + 1] == ':') return NONE;
             return !c->stmt[i] ? (block ? E_SEMI : E_UNEXPECTED) : k == K_CASE && c->kind[i + 1] == ':' ? E_EXPR : NONE;
         case ';': return e == NONE || block || b == B_STRUCT || (paren && e && c->kind[e - 1] == K_FOR) ? NONE : E_UNEXPECTED;
         case ',': return paren && c->kind[i + 1] == ')' ? E_UNEXPECTED : NONE;
+        case K_GENERIC: return c->kind[i + 1] != '(' || (i && ends_operand(c, i - 1)) ? E_UNEXPECTED : NONE;
         case '.': case '[': return c->role[i] != N_SEP || c->isdecl[i] || designator(c, i) ? NONE : E_EXPR;
         case T_ELLIPSIS: return paren && c->pk[e] == P_PARAMS && c->kind[i + 1] == ')' ? NONE : E_UNEXPECTED;
         case K_STATIC_ASSERT: return c->stmt[i] || p == ';' || p == '}' || p == T_EOF || (p == '{' && b == B_STRUCT) ? NONE : E_UNEXPECTED;
@@ -189,7 +196,7 @@ PASS(ex_closers, S_TOK) {
     uint q = c->role[i - 1], m = c->match[i], r = c->role[m];
     bool cast = c->kind[i - 1] == ')' && c->role[c->match[i - 1]] == N_CAST; // without an operand
     if (is_infix(q) || is_prefix(q) || cast) fail(c, i, E_EXPR);
-    else if (m == i - 1 && (r == N_GROUP || r == N_INDEX || (c->pk[m] == P_CTRL))) fail(c, i, E_EXPR);
+    else if (m == i - 1 && (r == N_GROUP || r == N_GENERIC || r == N_INDEX || (c->pk[m] == P_CTRL))) fail(c, i, E_EXPR);
 }
 
 // ---- Tree --------------------------------------------------------------------
@@ -204,7 +211,7 @@ PASS(ex_tree, S_TOK) {
     bool right_assoc = prec == 2 || prec == 3 || prec == 14;
     uint L = smaller_left(&m, i, key + right_assoc), R = smaller_right(&m, i, key + !right_assoc);
     uint kl = L == NONE ? 0 : c->key[L], kr = R == NONE || is_close(c->kind[R]) ? 0 : c->key[R];
-    c->lo[i] = is_atom(r) || is_prefix(r) ? i : L + 1; // NONE + 1 == 0
+    c->lo[i] = r == N_GENERIC ? i - 1 : is_atom(r) || is_prefix(r) ? i : L + 1; // NONE + 1 == 0
     if (is_infix(r) || is_prefix(r)) c->hi[i] = (R == NONE ? COUNT(c->st, S_TOK) : R) - 1;
     else if (r == N_DOT || r == N_ARROW) c->hi[i] = i + 1;
     else if (r == N_POSTINC || r == N_POSTDEC || r == N_ID || r == N_NUM || r == N_CHR) c->hi[i] = i;
@@ -219,7 +226,7 @@ PASS(ex_tree, S_TOK) {
     if (P != NONE && is_atom(c->role[P]) && c->role[P] != N_GROUP) P = NONE;
     c->parent[i] = P;
     if (P == NONE) {
-        c->t1[i] = 1;
+        c->t1[i] = c->enc[i] == NONE || c->pk[c->enc[i]] != P_GENERIC; // _Generic types its own parts
         if (c->hi[i] + 1 < COUNT(c->st, S_TOK)) c->eroot[c->hi[i] + 1] = i;
     } else if (i < P) c->lc[P] = i;
     else c->rc[P] = i;

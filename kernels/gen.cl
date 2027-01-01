@@ -729,7 +729,13 @@ PASS(quiet_ranges, S_TOK) {
     else if (k == '(' && (c->pk[i] == P_TYPE || c->pk[i] == P_PARAMS)) { from = i + (c->role[i] != N_NONE); to = c->match[i]; } // a cast's node is its '('
     else if (k == '{' && (c->bk[i] == B_STRUCT || c->bk[i] == B_ENUM)) { from = i; to = c->match[i]; }
     else if (k == K_STATIC_ASSERT || k == K_ALIGNAS) { from = i; to = c->match[i + 1]; }
-    else if (k == K_CASE) { from = i; for (to = i; !(c->kind[to] == ':' && c->lab[to]); to++) {} }
+    else if (k == K_CASE) { from = i; to = c->up[i]; }
+    else if (c->role[i] == N_GROUP && c->pk[i] == P_GENERIC) { // all but the chosen expression
+        from = i + 1;
+        to = c->lo[c->rc[i]] - 1;
+        atomic_inc(ATOMIC(c->t0[c->hi[c->rc[i]] + 1]));
+        atomic_dec(ATOMIC(c->t0[c->match[i] + 1]));
+    }
     if (from == NONE) return;
     atomic_inc(ATOMIC(c->t0[from]));
     atomic_dec(ATOMIC(c->t0[to + 1]));

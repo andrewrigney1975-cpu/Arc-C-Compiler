@@ -381,6 +381,10 @@ bits gives `int` or `unsigned`, and wider fields keep their type. Results of `=`
 one, and their offsets count from it. `ex_closers` rejects every misplaced keyword, `;`, or bracket before typing starts, because later passes rely on it.
 Limits: a local variable is aligned to at most 16 bytes, and old-style parameter lists (`int f(a) int a;`) are not supported.
 
+**`_Generic`.** Its `(` is a node, and its parts are typed in order as if they were operands. Then it becomes a pair of parentheses around the chosen
+expression, and the rest is marked as producing no code. Types do not record what only `_Generic` can see, so a separate word holds `const`, `volatile`,
+and `signed char` for each level of a type, up to 10 levels. `restrict` is ignored.
+
 **Structs.** Layout follows Clang's rules for Windows, including bit-fields and `#pragma pack`, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
@@ -474,7 +478,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M10 | `typeof`, `auto`, `constexpr`, `nullptr`, enums with a chosen type | Random programs using them match Clang |
 | M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
 
-M1 to M9.2 are done. The rest of M9 to M11 is planned:
+M1 to M9 are done. M10 and M11 are planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
