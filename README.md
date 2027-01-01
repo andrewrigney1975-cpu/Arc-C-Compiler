@@ -33,7 +33,7 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 ## Status
 
-The eight milestones of C99 are done. C23 is in progress behind `-std=c23`: its literals, preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto` and `nullptr` work, as does C11 with `_Generic`. The rest is planned as [milestone 11](docs/DESIGN.md#12-milestones). What works:
+The eight milestones of C99 are done. C23 is in progress behind `-std=c23`: its literals, preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto`, `nullptr` and most of its library work, as does C11 with `_Generic`. The rest is planned as [milestones 11.2 and 11.3](docs/DESIGN.md#12-milestones). What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers

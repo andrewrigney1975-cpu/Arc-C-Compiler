@@ -43,3 +43,21 @@ unsigned long long strtoull(const char *restrict, char **restrict, int);
 int system(const char *);
 size_t wcstombs(char *restrict, const wchar_t *restrict, size_t);
 int wctomb(char *, wchar_t);
+#if __STDC_VERSION__ >= 201112L
+// malloc aligns to 16 bytes. `free` could not release anything aligned to more, so that fails.
+static void *aligned_alloc(size_t align, size_t size) { return align <= 16 ? malloc(size) : 0; }
+#endif
+#if __STDC_VERSION__ >= 202311L
+#define __STDC_VERSION_STDLIB_H__ 202311L
+int _vsnprintf(char *, size_t, const char *, char *);
+int _vscprintf(const char *, char *);
+static void free_sized(void *p, size_t size) { free(p); }
+static void free_aligned_sized(void *p, size_t align, size_t size) { free(p); }
+static size_t memalignment(const void *p) { return (size_t)p & -(size_t)p; }
+static int strfromd(char *restrict to, size_t size, const char *restrict format, double x) {
+    if (size) { _vsnprintf(to, size, format, (char *)&x); to[size - 1] = 0; }
+    return _vscprintf(format, (char *)&x);
+}
+static int strfromf(char *restrict to, size_t size, const char *restrict format, float x) { return strfromd(to, size, format, x); }
+static int strfroml(char *restrict to, size_t size, const char *restrict format, long double x) { return strfromd(to, size, format, (double)x); }
+#endif

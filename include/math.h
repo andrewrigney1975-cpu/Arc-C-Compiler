@@ -1,5 +1,7 @@
 #pragma once
 #define HUGE_VAL (1e300 * 1e300)
+#undef INFINITY // <float.h> has these too in C23
+#undef NAN
 #define INFINITY ((float)HUGE_VAL)
 #define HUGE_VALF INFINITY
 #define NAN (-(float)(INFINITY * 0.0F))
@@ -134,3 +136,21 @@ static int __arccc_class(double x, double least) {
 #define isless(x, y) ((x) < (y))
 #define islessequal(x, y) ((x) <= (y))
 #define islessgreater(x, y) ((x) < (y) || (x) > (y))
+#if __STDC_VERSION__ >= 202311L
+#define __STDC_VERSION_MATH_H__ 202311L
+#define iszero(x) ((x) == 0)
+#define issubnormal(x) (fpclassify(x) == FP_SUBNORMAL)
+static double exp10(double x) { return pow(10, x); }
+static float exp10f(float x) { return (float)pow(10, x); }
+static double roundeven(double x) { return fabs(x) < 4503599627370496 ? copysign(x - remainder(x, 1), x) : x; }
+static float roundevenf(float x) { return (float)roundeven(x); }
+// A NaN is the result of the first two functions, and ignored by the other two. -0 is less than 0.
+static double fmaximum(double x, double y) { return _isnan(x) ? x : _isnan(y) ? y : x > y || (x == y && copysign(1, x) > 0) ? x : y; }
+static double fminimum(double x, double y) { return _isnan(x) ? x : _isnan(y) ? y : x < y || (x == y && copysign(1, x) < 0) ? x : y; }
+static double fmaximum_num(double x, double y) { return _isnan(x) ? y : _isnan(y) ? x : fmaximum(x, y); }
+static double fminimum_num(double x, double y) { return _isnan(x) ? y : _isnan(y) ? x : fminimum(x, y); }
+static float fmaximumf(float x, float y) { return (float)fmaximum(x, y); }
+static float fminimumf(float x, float y) { return (float)fminimum(x, y); }
+static float fmaximum_numf(float x, float y) { return (float)fmaximum_num(x, y); }
+static float fminimum_numf(float x, float y) { return (float)fminimum_num(x, y); }
+#endif

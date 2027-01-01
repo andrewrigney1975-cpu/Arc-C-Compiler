@@ -486,9 +486,11 @@ correctly, but declare things with language extensions that the parser does not 
 | M9.3 | `_Generic` | Matches Clang, including on `const` pointers |
 | M10.1 | `constexpr`, enums with a chosen type | Random programs using them match Clang |
 | M10.2 | `typeof`, `auto`, `nullptr` | As M10.1 |
-| M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
+| M11.1 | C23 library additions | Results match independent checks; the gaps left are listed here |
+| M11.2 | `#embed` | Matches Clang |
+| M11.3 | `_BitInt` up to 64 bits | Random programs using it match Clang |
 
-M1 to M10 are done. M11 is planned:
+M1 to M11.1 are done. M11.2 and M11.3 are planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
@@ -497,7 +499,12 @@ M1 to M10 are done. M11 is planned:
 - **M10.** The type of a variable can now depend on an expression. The rounds that settle array sizes (section 8) would settle these too, so
   long chains of dependent declarations will have a limit. Structs declared twice with the same members become one type.
 - **M11.** C23 requires `_BitInt` only up to the width of `long long`, which fits the registers in use. `<stdbit.h>`, `<stdckdint.h>`, and
-  `printf` formats the Windows libraries lack, such as `%b`, need code of our own.
+  `printf` formats the Windows libraries lack, such as `%b`, are C code in our headers.
+  - In C23 `printf` and its relatives are wrappers. Formats without `%b` or lengths such as `w32` go straight to the DLL; others are printed one conversion at a time.
+  - Static functions in headers are compiled into every program that includes them, used or not.
+  - `aligned_alloc` fails for more than 16 bytes, because `free` could not release the result.
+  - Still missing: `%b` and `0b` in `scanf` and `strtol`, `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, `strfrom` functions' checks of their format, and in `<math.h>`
+    the functions on multiples of pi, `fromfp`, `nextup`, `llogb`, `pown`, `rootn` and similar.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.
 
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,

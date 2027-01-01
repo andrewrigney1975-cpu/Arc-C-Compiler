@@ -13,3 +13,24 @@ struct tm *localtime(const time_t *);
 time_t mktime(struct tm *);
 size_t strftime(char *restrict, size_t, const char *restrict, const struct tm *restrict);
 time_t time(time_t *);
+#if __STDC_VERSION__ >= 201112L
+#define TIME_UTC 1
+struct timespec { time_t tv_sec; long tv_nsec; };
+struct __arccc_timeb { time_t time; unsigned short ms; short zone, dst; };
+void _ftime64(struct __arccc_timeb *);
+static int timespec_get(struct timespec *to, int base) {
+    struct __arccc_timeb now;
+    if (base != TIME_UTC) return 0;
+    _ftime64(&now);
+    to->tv_sec = now.time;
+    to->tv_nsec = now.ms * 1000000L;
+    return base;
+}
+#endif
+#if __STDC_VERSION__ >= 202311L
+#define __STDC_VERSION_TIME_H__ 202311L
+time_t _mkgmtime64(struct tm *);
+static time_t timegm(struct tm *t) { return _mkgmtime64(t); }
+static struct tm *gmtime_r(const time_t *at, struct tm *to) { struct tm *t = gmtime(at); return t ? *to = *t, to : 0; }
+static struct tm *localtime_r(const time_t *at, struct tm *to) { struct tm *t = localtime(at); return t ? *to = *t, to : 0; }
+#endif

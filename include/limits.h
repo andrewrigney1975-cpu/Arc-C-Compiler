@@ -18,3 +18,19 @@
 #define LLONG_MIN (-9223372036854775807LL - 1)
 #define LLONG_MAX 9223372036854775807LL
 #define ULLONG_MAX 0xffffffffffffffffULL
+#if __STDC_VERSION__ >= 202311L
+#define __STDC_VERSION_LIMITS_H__ 202311L
+#define BOOL_MAX 1
+#define BOOL_WIDTH 1
+#define CHAR_WIDTH 8
+#define SCHAR_WIDTH 8
+#define UCHAR_WIDTH 8
+#define SHRT_WIDTH 16
+#define USHRT_WIDTH 16
+#define INT_WIDTH 32
+#define UINT_WIDTH 32
+#define LONG_WIDTH 32
+#define ULONG_WIDTH 32
+#define LLONG_WIDTH 64
+#define ULLONG_WIDTH 64
+#endif
