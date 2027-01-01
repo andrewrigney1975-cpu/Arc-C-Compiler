@@ -557,7 +557,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M13.2 | Cheaper calls: fewer copies of structs, and results built in place | |
 | M13.3 | Floating-point temporaries in `xmm` registers | |
 | M13.4 | Local variables in registers | |
-| M13.5 | Small functions inlined, if the token-order layout allows it | |
+| M13.5 | Small functions inlined | |
 
 M0 to M12 are done:
 
@@ -616,6 +616,7 @@ including writing a PE file from the GPU.
 | M7 matches Clang on odd input | Random macros, conditions, and redefinitions | All programs that Clang accepts match |
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
 | M8 compiles 64 MiB in one submission | 2,364 different random programs in one file of 66,883,509 bytes | Same output as Clang; 257 ms of GPU time, longest pass 26 ms, 0.84 s in all. Clang `-O0` took 28.5 s |
+| M13 still compiles that much quickly | 2,222 such programs, 65,982,641 bytes | Same output; 391 ms of GPU time, longest pass 37 ms, 0.99 s in all. Clang `-O0` took 23.8 s |
 | M8 loads headers quickly | `windows.h`, 276,862 tokens | 251 ms of GPU time for the last attempt, after 13 attempts of 1 to 6 ms. In M7 about a dozen attempts each repeated the walk, at up to 352 ms |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |
