@@ -34,16 +34,16 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 [examples/cube.c](examples/cube.c) is a longer one: a spinning 3D cube drawn with text, which Clang compiles too.
 
 [examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows, reflections, refraction,
-depth of field and chromatic aberration. Built with arccc and with Clang, it writes
-exactly the same image:
+area lights, bump mapping, antialiasing, and a lens with depth of field, distortion and chromatic aberration.
+Built with arccc and with Clang, it writes exactly the same image:
 
 ![A pyramid of spheres, from matt at the bottom to a mirror at the top, and clearer towards the right](docs/spheres.png)
 
 ## Status
 
 C99 is the default. `-std=c11` adds the language features of C11, including `_Generic`. `-std=c23` adds those of C23: its literals,
-preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto`, `nullptr`, `#embed`, `_BitInt` up to 64 bits, and most of its library.
-Work continues on very large tables and on the gaps in the library, as [milestone 12](docs/DESIGN.md#12-milestones). What works:
+preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto`, `nullptr`, `#embed`, `_BitInt` up to 64 bits, and its library.
+All [planned milestones](docs/DESIGN.md#12-milestones) are done. What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
@@ -58,7 +58,7 @@ What does not:
 - Optimisation of the generated code, and debug information
 - Object files and libraries. All sources are compiled together
 - Microsoft or GNU extensions. Microsoft's own headers preprocess correctly but do not compile
-- `<complex.h>`, `<fenv.h>`, `<tgmath.h>`, and `<uchar.h>`. Threads and atomics
+- `<complex.h>`, threads, and atomics
 - Reporting more than the first error in each source file
 
 ## Results
@@ -74,17 +74,18 @@ All measured on an Arc A770 16 GB. "Matches" means compared with Clang.
 GPU time leaves out starting up and copying data. Small files gain little: starting up takes most of the time, about
 0.1 s. arccc accepts up to 64 MiB of source and headers at once.
 
-`tools/metrics.py` compares compile time, size, and speed of the result for any program. For
-`examples/spheres.c`, at 640 x 360 pixels and 9 points per pixel:
+`tools/metrics.py` compares compile time, size, and speed of the result for any program.
+`tools/bench.py` does so for the fixed programs in `bench/`, checks their output, and adds the results to
+[bench/history.csv](bench/history.csv), to follow the effect of optimisations. For the ray tracer, at 320 x 180 pixels:
 
-| Compiler | Compile | `.exe` | Machine code | Run |
-|---|---|---|---|---|
-| arccc | 144 ms | 53,760 bytes | 50,249 bytes | 62.7 s |
-| Clang `-O0` | 203 ms | 45,056 bytes | 29,272 bytes | 25.8 s |
-| Clang `-O2` | 301 ms | 34,304 bytes | 18,632 bytes | 5.0 s |
+| Compiler | Compile | Machine code | Run |
+|---|---|---|---|
+| arccc | 148 ms | 63,603 bytes | 40.2 s |
+| Clang `-O0` | 143 ms | 46,616 bytes | 15.3 s |
+| Clang `-O2` | 268 ms | 31,976 bytes | 3.2 s |
 
-Clang links to the DLLs of the C library here, as arccc does. arccc does not optimise, and includes unused functions
-of the headers, so its programs are larger and slower. Its strength is compiling large sources.
+Clang links to the DLLs of the C library here, as arccc does. arccc does not optimise yet, so its programs are larger
+and slower. Its strength is compiling large sources.
 
 ## Requirements
 

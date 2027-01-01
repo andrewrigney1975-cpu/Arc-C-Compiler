@@ -16,9 +16,11 @@ def code_size(path): # of the section with machine code
     count, header = struct.unpack_from("<H", d, at + 2)[0], struct.unpack_from("<H", d, at + 16)[0]
     return sum(struct.unpack_from("<I", d, at + 20 + header + 40 * i + 8)[0] for i in range(count) if d[at + 20 + header + 40 * i:][:5] == b".text")
 
-def best(runs, action):
+def best(runs, action, output=None): # a virus scanner may check an old output before it is replaced, so that goes first
     times = []
-    for _ in range(runs): start = time.perf_counter(); action(); times.append(time.perf_counter() - start)
+    for _ in range(runs):
+        if output and os.path.exists(output): os.remove(output)
+        start = time.perf_counter(); action(); times.append(time.perf_counter() - start)
     return min(times)
 
 def main():
@@ -37,7 +39,7 @@ def main():
         def compile():
             line = [*command, source, "-o", exe]; r = subprocess.run(line, capture_output=True, text=True) if k else gpu.run(line, text=True)
             if r.returncode: sys.exit(f"{name}: {r.stderr or r.stdout}")
-        compile(); built = best(runs, compile); result = []
+        compile(); built = best(runs, compile, exe); result = []
         def run():
             r = subprocess.run([exe, *(out if a == "OUT" else a for a in args)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             result[:] = [r.returncode, r.stdout, open(out, "rb").read() if "OUT" in args else b""]
