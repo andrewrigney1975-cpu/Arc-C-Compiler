@@ -422,6 +422,12 @@ Of several values for the same place in a static object the last one counts. The
 
 ## 9. Code generation
 
+### 9.0 What gets code
+
+Only functions and static variables that `main` can reach get code, data, strings and DLL imports. Every use of such a name is an edge from the function or
+variable around it. 64 rounds follow the edges, each from what earlier rounds found, so the result never depends on timing. If the last round still
+finds something, everything is kept. This made the example `cube.exe` a third smaller, as `<math.h>` has many static functions **[tested]**.
+
 ### 9.1 Registers without an allocator
 
 Pareas's register allocator walked each function sequentially and dominated its backend time. V1 avoids that step:
@@ -524,7 +530,7 @@ M0 to M12.1 are done:
 - **M11.** C23 requires `_BitInt` only up to the width of `long long`, which fits the registers in use. `<stdbit.h>`, `<stdckdint.h>`, and
   `printf` formats the Windows libraries lack, such as `%b`, are C code in our headers.
   - In C23 `printf` and its relatives are wrappers. Formats without `%b` or lengths such as `w32` go straight to the DLL; others are printed one conversion at a time.
-  - Static functions in headers are compiled into every program that includes them, used or not.
+  - Headers may define static functions freely, because unused ones are left out of the program (section 9).
   - `aligned_alloc` fails for more than 16 bytes, because `free` could not release the result.
   - `#embed` is an `#include` of a file that the host makes up, with the bytes as numbers. The GPU sends everything after `#embed`, with macros
     expanded, and the host understands the parameters, including `clang::offset`. Names are looked up like those of headers, also with `-I`.

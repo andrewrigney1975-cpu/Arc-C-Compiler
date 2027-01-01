@@ -54,6 +54,7 @@ enum {
 #define L_MAIN 2  // DCL row of main
 #define L_ERROR 3 // error without a location
 #define L_PENDING 4 // last round in which a size was still unknown
+#define L_LIVE 15   // last round that reached a definition
 #define L_IMPORTS 5 // imported functions
 #define L_IMPSIZE 6 // bytes of import tables at the start of .rdata
 #define L_CODE 7    // address of code offset 0; this and the rest are relative to the image

@@ -7,6 +7,7 @@ kernel void link_init(global uint *link, uint std) {
     link[L_MAIN] = NONE;
     link[L_ERROR] = 0;
     link[L_PENDING] = 0;
+    link[L_LIVE] = 0;
     link[L_LEX] = 0;
     link[L_STD] = std;
 }

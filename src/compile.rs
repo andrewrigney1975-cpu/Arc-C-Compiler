@@ -336,7 +336,7 @@ impl Input {
             (REGION, chunks.div_ceil(CHUNK_BYTES) + 1), (LEX, tokens + tokens / 8 + 256), (TOK, tokens),
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
-            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64),
+            (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64), (REF, tokens / 16 + 64),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -725,7 +725,15 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     checkpoint(p, false)
 }
 
+/// Rounds that look for what main reaches. Must match kernels/gen.cl.
+const LIVE_ROUNDS: u32 = 64;
+
 fn generate(p: &mut Pipe) -> Result<()> {
+    p.pass(DCL, "live_clear", 0)?;
+    p.pass(TOK, "ref_flag", 0)?;
+    p.compact(TOK, REF, "t2", "t1", "ref_tok")?;
+    p.pass(REF, "ref_ends", 0)?;
+    for round in 1..=LIVE_ROUNDS { p.pass(REF, "live", round)?; }
     p.one("import_clear", "ctx 0")?;
     p.pass(TOK, "import_uses", 0)?;
     p.one("import_layout", "ctx 0")?;

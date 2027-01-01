@@ -728,9 +728,43 @@ static void emit_self(Out *o, uint t) {
 
 // ---- Passes ------------------------------------------------------------------
 
-static bool in_function(constant Ctx *c, uint t) {
+// Only what main can reach gets code and data. Calls deeper than the last round are rare enough to keep everything then.
+#define LIVE_ROUNDS 64 // must match src/compile.rs
+inline bool is_live(constant Ctx *c, uint d) { return c->dcl_live[d] != NONE || c->link[L_LIVE] == LIVE_ROUNDS; }
+
+static uint function_of(constant Ctx *c, uint t) { // its DCL row, if t is in a function's body
     uint f = c->fn[t] + (c->bk[t] == B_FUNC);
-    return f && t <= c->match[c->func_tok[f - 1]];
+    return f && t <= c->match[c->func_tok[f - 1]] ? c->fn_dcl[f - 1] : NONE;
+}
+static bool in_function(constant Ctx *c, uint t) { uint d = function_of(c, t); return d != NONE && is_live(c, d); }
+
+// The function that token t is in, or the variable outside functions that it helps to initialise.
+static uint owner_of(constant Ctx *c, uint t) {
+    uint d = function_of(c, t);
+    if (d != NONE) return d;
+    while (c->enc[t] != NONE) t = c->enc[t];
+    while (t && c->kind[t] != ';' && !(c->kind[t] == '=' && c->role[t] == N_SEP)) t = (is_close(c->kind[t]) ? c->match[t] : t) - 1;
+    return c->kind[t] == '=' && c->role[t] == N_SEP ? c->eroot[t] : NONE;
+}
+
+PASS(live_clear, S_DCL) { c->dcl_live[i] = i == c->link[L_MAIN] ? 0 : NONE; }
+PASS(ref_flag, S_TOK) {
+    uint d = c->role[i] == N_ID ? c->use[i] : NONE, flag = 0;
+    if (d != NONE && c->dcl_def[d] != NONE) flag = c->dcl_kind[d] == D_FUNC || has_storage(c, d);
+    c->t1[i] = flag;
+    c->t2[i] = i;
+}
+PASS(ref_ends, S_REF) {
+    uint t = c->ref_tok[i];
+    c->ref_from[i] = owner_of(c, t);
+    c->ref_to[i] = c->dcl_def[c->use[t]];
+}
+// A round looks only at what earlier rounds reached, so the result does not depend on the order of the rows.
+PASS(live, S_REF) {
+    uint from = c->ref_from[i], to = c->ref_to[i];
+    if (c->link[L_LIVE] + 1 < arg || from == NONE || !(c->dcl_live[from] < arg) || c->dcl_live[to] != NONE) return;
+    c->dcl_live[to] = arg;
+    c->link[L_LIVE] = arg;
 }
 
 PASS(quiet_clear, S_TOK) { c->t0[i] = 0; }
@@ -871,8 +905,9 @@ PASS(import_uses, S_TOK) {
     if (d == NONE || c->dcl_def[d] != NONE || (c->dcl_kind[d] != D_FUNC && c->dcl_kind[d] != D_VAR)) return;
     uint k = c->dcl_kind[d] == D_FUNC ? find_import(c, i) : NONE;
     if (k == NONE) { fail(c, i, E_UNDEFINED); return; }
+    uint owner = owner_of(c, i);
     c->dcl_imp[d] = k;
-    c->imp_slot[k] = 1;
+    if (owner != NONE && is_live(c, owner)) c->imp_slot[k] = 1;
 }
 // Numbers the imports in use, grouped by DLL.
 ONCE(import_layout) {
@@ -887,9 +922,14 @@ ONCE(import_layout) {
     c->link[L_IMPSIZE] = (IMPORT_NAMES(n) + names + DLL_NAMES_SIZE + 15) & ~15u;
 }
 
+inline bool live_string(constant Ctx *c, uint t) {
+    if (c->role[t] != N_STR) return false;
+    uint owner = owner_of(c, t);
+    return owner != NONE && is_live(c, owner);
+}
 PASS(string_sizes, S_TOK) {
     uint n = 0;
-    if (c->role[i] == N_STR) {
+    if (live_string(c, i)) {
         Chars s = chars_begin(c, i);
         uint ch;
         while (chars_next(c, &s, &ch)) n++;
@@ -902,8 +942,9 @@ PASS(data_sizes, S_DCL) {
     if (has_storage(c, i) && c->dcl_def[i] == i) {
         uint n = size_of(c, c->dcl_type[i]);
         if (n == UNKNOWN || c->dcl_type[i] == TY_VOID) { fail(c, c->dcl_name[i], E_INCOMPLETE); n = 0; }
+        if (!is_live(c, i)) n = 0;
         n = (n + 15) & ~15u;
-        if (c->dcl_align[i] > 16) n += c->dcl_align[i]; // room to move it
+        if (n && c->dcl_align[i] > 16) n += c->dcl_align[i]; // room to move it
         *(c->kind[c->dcl_end[i]] == '=' ? &data : &bss) = n;
     }
     c->t_data[i] = data;
@@ -918,7 +959,7 @@ static void write_chars(constant Ctx *c, uint t, global uchar *p, uint room) {
     for (; room >= w && chars_next(c, &s, &ch); room -= w, p += w) write_value(p, ch, w);
 }
 PASS(write_strings, S_TOK) {
-    if (c->role[i] == N_STR) write_chars(c, i, c->out + rdata_file(c) + c->link[L_STRS] - c->link[L_RDATA] + c->str_off[i], UINT_MAX);
+    if (live_string(c, i)) write_chars(c, i, c->out + rdata_file(c) + c->link[L_STRS] - c->link[L_RDATA] + c->str_off[i], UINT_MAX);
 }
 
 // Places variables: dcl_loc becomes an address relative to the image.
@@ -940,7 +981,7 @@ PASS(dup_objects, S_TOK) {
 PASS(dup_flag, S_EXPR) {
     uint t = c->ex_tok[i], own = c->ini_own[t];
     c->ex_row[i] = i;
-    c->ex_dup[i] = c->ini_ty[t] != NONE && !(own & SYM_STR) && has_storage(c, own) && c->t_bss[own];
+    c->ex_dup[i] = c->ini_ty[t] != NONE && !(own & SYM_STR) && has_storage(c, own) && is_live(c, own) && c->t_bss[own];
 }
 PASS(dup_key, S_DUP) { uint t = c->ex_tok[c->dup_ex[i]]; c->dup_key[i] = c->dcl_loc[c->ini_own[t]] + c->ini_off[t]; }
 typedef struct { ulong from, to; uint t; } Place; // in bits
@@ -966,7 +1007,7 @@ PASS(dup_drop, S_DUP) {
 }
 PASS(write_data, S_EXPR) {
     uint t = c->ex_tok[i], ty = c->ini_ty[t], own = c->ini_own[t];
-    if (ty == NONE || (own & SYM_STR) || !has_storage(c, own)) return;
+    if (ty == NONE || (own & SYM_STR) || !has_storage(c, own) || !is_live(c, own)) return;
     global uchar *p = c->out + data_file(c) + c->dcl_loc[own] - c->link[L_DATA] + c->ini_off[t];
     if (rec_kind(c, ty) == R_ARRAY) { write_chars(c, strip_groups(c, t), p, size_of(c, ty)); return; }
     ulong v = c->cval[t];
