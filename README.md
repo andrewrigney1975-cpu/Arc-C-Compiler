@@ -35,7 +35,7 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 [examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows, reflections, refraction,
 area lights, bump mapping, antialiasing, and a lens with depth of field, distortion and chromatic aberration.
-Built with arccc and with Clang, it writes exactly the same image:
+Built with arccc and with Clang, it writes exactly the same image. This one is 3840 x 2160, from the arccc build:
 
 ![A pyramid of spheres, from matt at the bottom to a mirror at the top, and clearer towards the right](docs/spheres.png)
 
