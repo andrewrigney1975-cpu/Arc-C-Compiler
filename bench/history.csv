@@ -17,3 +17,5 @@ date,commit,compiler,program,compile_ms,exe_bytes,code_bytes,run_s,note
 2027-01-02,d8bed46+,arccc,integers,159,3584,1942,0.48,inlined small functions
 2027-01-02,6e20a0b+,arccc,spheres,240,39936,36884,6.88,structs in registers; direct jumps; sqrt inline
 2027-01-02,6e20a0b+,arccc,integers,171,3584,2004,0.50,structs in registers; direct jumps; sqrt inline
+2027-01-02,89496a1+,arccc,spheres,125,39936,36884,6.72,fewer and cheaper attempts for headers
+2027-01-02,89496a1+,arccc,integers,117,3584,2004,0.47,fewer and cheaper attempts for headers

@@ -1,7 +1,7 @@
 //! Device setup, buffers, and the pass recorder.
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use crate::ze::*;
-use std::{cell::RefCell, collections::HashMap, ffi::CString, fmt, ptr, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap}, ffi::CString, fmt, ptr, rc::Rc};
 
 mod modules {
     include!(concat!(env!("OUT_DIR"), "/modules.rs"));
@@ -45,11 +45,17 @@ struct Device {
     modules: Vec<Handle>,
     kernels: RefCell<HashMap<&'static str, Handle>>,
     profiling: std::cell::Cell<bool>,
+    /// Freed device memory by its size in words, for the next attempt. Allocating all tables takes several ms.
+    spare: RefCell<BTreeMap<usize, Vec<Handle>>>,
 }
+
+/// Larger buffers (in words) go back to the driver, so that big compilations do not keep memory they no longer need.
+const MOST_SPARE: usize = 1 << 20;
 
 impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
+            for p in self.spare.get_mut().values().flatten() { zeMemFree(self.ctx, *p); }
             for k in self.kernels.get_mut().values() { zeKernelDestroy(*k); }
             for m in &self.modules { zeModuleDestroy(*m); }
             if !self.queue.is_null() { zeCommandQueueDestroy(self.queue); }
@@ -67,8 +73,8 @@ fn memory_lock() -> MutexGuard<'static, ()> { MEMORY.lock().unwrap_or_else(|e| e
 #[derive(Clone)]
 pub struct Gpu(Rc<Device>);
 
-/// Device memory holding `len` u32 elements.
-pub struct Buffer { ptr: Handle, len: usize, dev: Rc<Device> }
+/// Device memory holding `len` u32 elements, with room for `room`. Its contents are random at first.
+pub struct Buffer { ptr: Handle, len: usize, room: usize, dev: Rc<Device> }
 
 impl Buffer {
     pub fn len(&self) -> usize { self.len }
@@ -76,7 +82,11 @@ impl Buffer {
     pub fn is_empty(&self) -> bool { self.len == 0 }
 }
 impl Drop for Buffer {
-    fn drop(&mut self) { let _lock = memory_lock(); unsafe { zeMemFree(self.dev.ctx, self.ptr); } }
+    fn drop(&mut self) {
+        if self.room <= MOST_SPARE { self.dev.spare.borrow_mut().entry(self.room).or_default().push(self.ptr); return; }
+        let _lock = memory_lock();
+        unsafe { zeMemFree(self.dev.ctx, self.ptr); }
+    }
 }
 
 struct Staging { ptr: Handle, dev: Rc<Device> }
@@ -93,7 +103,7 @@ impl Gpu {
         ze!(zeDeviceGet(driver, &mut n, &mut dev))?;
         let mut ctx = ptr::null_mut();
         ze!(zeContextCreate(driver, &ContextDesc { stype: CONTEXT_DESC, next: ptr::null(), flags: 0 }, &mut ctx))?;
-        let mut d = Device { dev, ctx, queue: ptr::null_mut(), modules: vec![], kernels: Default::default(), profiling: Default::default() };
+        let mut d = Device { dev, ctx, queue: ptr::null_mut(), modules: vec![], kernels: Default::default(), profiling: Default::default(), spare: Default::default() };
         let desc = QueueDesc { stype: QUEUE_DESC, next: ptr::null(), ordinal: 0, index: 0, flags: 0, mode: 0, priority: 0 };
         ze!(zeCommandQueueCreate(ctx, dev, &desc, &mut d.queue))?;
         for (_, native, spirv) in modules::MODULES {
@@ -131,11 +141,15 @@ impl Gpu {
     }
 
     pub fn alloc(&self, len: usize) -> Result<Buffer> {
+        let room = len.max(1);
+        if let Some((&room, list)) = self.0.spare.borrow_mut().range_mut(room..=2 * room + 1024).find(|x| !x.1.is_empty()) {
+            return Ok(Buffer { ptr: list.pop().unwrap(), len, room, dev: self.0.clone() });
+        }
         let desc = DeviceMemDesc { stype: DEVICE_MEM_DESC, next: ptr::null(), flags: 0, ordinal: 0 };
         let mut p = ptr::null_mut();
         let _lock = memory_lock();
-        ze!(zeMemAllocDevice(self.0.ctx, &desc, len.max(1) * 4, 64, self.0.dev, &mut p))?;
-        Ok(Buffer { ptr: p, len, dev: self.0.clone() })
+        ze!(zeMemAllocDevice(self.0.ctx, &desc, room * 4, 64, self.0.dev, &mut p))?;
+        Ok(Buffer { ptr: p, len, room, dev: self.0.clone() })
     }
 
     fn staging(&self, len: usize) -> Result<Staging> {

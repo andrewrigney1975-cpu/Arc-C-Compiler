@@ -529,7 +529,11 @@ impl Compiler {
         fetch: impl Fn(&Done, &Status) -> Result<T>) -> Result<std::result::Result<T, String>> {
         let mut files = Files::new(sources, options);
         let mut caps = [0; SLOTS];
+        let mut seen = FIXED_FILES; // files that earlier attempts have read
         loop {
+            // While new files may ask for headers, stop after the preprocessor: recording and skipping the other passes takes longer.
+            let only_headers = files.list[seen..].iter().any(|f| mentions_files(&f.bytes));
+            seen = files.list.len();
             let input = Input::new(&files);
             input.guess(&mut caps);
             let mut requests = vec![];
@@ -542,11 +546,12 @@ impl Compiler {
                 let mut p = input.pipe(&self.gpu, caps)?;
                 lex(&mut p)?;
                 preprocess(&mut p, scan_ahead)?;
-                more(&mut p)?;
+                if !only_headers { more(&mut p)?; }
                 p.run_custom("diag_size", "diag_place", "ctx 2")?;
                 p.one("diag_text", "ctx")?;
                 let (mut status, d) = p.finish()?;
                 let result = match status.state {
+                    State::Ok if only_headers => None,
                     State::Ok => Some(Ok(fetch(&d, &status)?)),
                     State::SourceError => {
                         let text = d.bytes("diag", status.count[DIAG as usize] as usize)?;
@@ -563,6 +568,9 @@ impl Compiler {
         }
     }
 }
+
+/// May this file ask for others? A directive hidden from this only costs an attempt.
+fn mentions_files(text: &[u8]) -> bool { [&b"include"[..], b"embed"].iter().any(|w| text.windows(w.len()).any(|x| x == *w)) }
 
 /// Headers are loaded before they are known to be needed up to this many bytes.
 const SCAN_AHEAD: usize = 16 << 20;

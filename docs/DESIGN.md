@@ -629,6 +629,7 @@ including writing a PE file from the GPU.
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
 | M8 compiles 64 MiB in one submission | 2,364 different random programs in one file of 66,883,509 bytes | Same output as Clang; 257 ms of GPU time, longest pass 26 ms, 0.84 s in all. Clang `-O0` took 28.5 s |
 | M13 still compiles that much quickly | 2,222 such programs, 65,982,641 bytes | Same output; 391 ms of GPU time, longest pass 37 ms, 0.99 s in all. Clang `-O0` took 23.8 s |
+| Empty passes cost time | `spheres.c`, three attempts of 933 passes each | 4 ms of GPU time in 24 to 30 ms: about 25 µs between passes, even if they have nothing to do. Attempts that only look for headers now stop after the preprocessor, and attempts use the same table memory again: 150 ms in all instead of 200 |
 | M8 loads headers quickly | `windows.h`, 276,862 tokens | 251 ms of GPU time for the last attempt, after 13 attempts of 1 to 6 ms. In M7 about a dozen attempts each repeated the walk, at up to 352 ms |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
 | M3 is fast | 27 MB, 200,001 functions | 67 ms of GPU time after a 7 ms sizing attempt |

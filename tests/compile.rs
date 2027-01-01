@@ -245,3 +245,27 @@ fn misplaced_tokens_are_errors() {
         assert_eq!(got, Outcome::Errors(format!("t.c:{want}\n")), "{text}");
     }
 }
+
+/// Table memory is used again by later compilations, so no pass may count on what is in it at first.
+#[test]
+fn earlier_compilations_leave_no_trace() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut jobs = vec![];
+    for (dir, std) in [("c", Std::C99), ("c11", Std::C11), ("c23", Std::C23)] {
+        for e in fs::read_dir(root.join("tests").join(dir)).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|x| x == "c") { jobs.push((path, std)); }
+        }
+    }
+    jobs.sort_by(|a, b| a.0.cmp(&b.0));
+    let compile = |c: &Compiler, (path, std): &(PathBuf, Std)| {
+        let options = Options { std: *std, ..Default::default() };
+        match c.compile_with(&[Source { name: path.to_str().unwrap().into(), bytes: fs::read(path).unwrap() }], &options).unwrap() {
+            Outcome::Executable(b) => b,
+            Outcome::Errors(e) => panic!("unexpected errors:\n{e}"),
+        }
+    };
+    let used = Compiler::new().unwrap();
+    for j in &jobs { compile(&used, j); }
+    for j in jobs.iter().rev() { assert!(compile(&used, j) == compile(&Compiler::new().unwrap(), j), "{} differs", j.0.display()); }
+}
