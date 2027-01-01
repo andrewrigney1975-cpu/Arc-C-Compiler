@@ -25,11 +25,11 @@ static bool ends_operand(constant Ctx *c, uint t) {
     uint k = c->kind[t];
     if (k == T_ID) return !c->lab[t] && !(t && c->kind[t - 1] == '.' && designator(c, t - 1));
     if (k == ']') return !designator(c, c->match[t]);
-    if (k == T_NUM || k == T_STR || k == T_CHR) return true;
+    if (k == T_NUM || k == T_STR || k == T_CHR || k == K_TRUE || k == K_FALSE || k == K_VA) return true;
     uint m = c->match[t];
     if (k == ')') {
         if (c->pk[m] == P_CTRL) return false;
-        return c->pk[m] != P_TYPE || (m && c->kind[m - 1] == K_SIZEOF);
+        return c->pk[m] != P_TYPE || (m && (c->kind[m - 1] == K_SIZEOF || c->kind[m - 1] == K_ALIGNOF));
     }
     return k == '}' && c->bk[m] == B_INIT && c->kind[m - 1] == ')';
 }
@@ -51,16 +51,17 @@ static uint role_of(constant Ctx *c, uint t) {
         case T_ID:
             if (c->lab[t]) return N_NONE;
             return p == '.' || p == T_ARROW ? N_NONE : N_ID;
-        case T_NUM: return N_NUM;
+        case K_VA: return N_ID;
+        case T_NUM: case K_TRUE: case K_FALSE: return N_NUM;
         case T_CHR: return N_CHR;
         case T_STR: return p == T_STR ? N_NONE : N_STR; // the first string owns the rest
-        case K_SIZEOF: {
+        case K_SIZEOF: case K_ALIGNOF: {
             bool type = c->kind[t + 1] == '(' && c->pk[t + 1] == P_TYPE && c->kind[c->match[t + 1] + 1] != '{';
             return type ? N_SIZEOF_TYPE : N_SIZEOF;
         }
         case '(':
             if (c->pk[t] == P_CTRL) return N_SEP;
-            if (c->pk[t] == P_TYPE) return c->kind[c->match[t] + 1] == '{' ? N_LITERAL : p == K_SIZEOF ? N_NONE : N_CAST;
+            if (c->pk[t] == P_TYPE) return c->kind[c->match[t] + 1] == '{' ? N_LITERAL : p == K_SIZEOF || p == K_ALIGNOF ? N_NONE : N_CAST;
             return after ? N_CALL : N_GROUP;
         case '[': return after ? N_INDEX : N_SEP;
         case '.': return after ? N_DOT : N_SEP;
@@ -83,7 +84,7 @@ static uint role_of(constant Ctx *c, uint t) {
             if (e != NONE && (c->bk[e] == B_ENUM || (c->bk[e] == B_INIT && !after))) return N_SEP;
             return t && c->isdecl[t - 1] ? N_SEP : N_ASSIGN;
         case ',': // refined by ternary depth in ex_keys
-            if (e != NONE && c->kind[e] == '(') return N_COMMA;
+            if (e != NONE && c->kind[e] == '(') return e && c->kind[e - 1] == K_STATIC_ASSERT ? N_SEP : N_COMMA;
             if (e != NONE && c->kind[e] == '[') return N_COMMA;
             return e != NONE && c->bk[e] != B_INIT && c->bk[e] != B_ENUM ? N_COMMA : N_SEP;
         case T_SHL_EQ: case T_SHR_EQ: return N_OPASSIGN;
@@ -157,10 +158,37 @@ PASS(ex_keys, S_TOK) {
         if (!after) fail(c, i, E_EXPR);
     } else if (r == N_SEP && (hungry || (q == N_SEP && c->kind[i - 1] == '='))) fail(c, i, E_EXPR);
 }
+
+// The error for a token that cannot stand where it does, or NONE. Later passes rely on this: a
+// stray `;` or keyword would send them to rows that do not exist, or round in circles.
+static uint misplaced(constant Ctx *c, uint i) {
+    uint k = c->kind[i], e = c->enc[i], p = i ? c->kind[i - 1] : T_EOF, b = e == NONE ? B_NONE : c->bk[e];
+    bool block = b == B_BLOCK || b == B_FUNC, init = b == B_INIT, paren = e != NONE && c->kind[e] == '(';
+    switch (k) {
+        case K_WHILE: if (c->aux[i] != NONE && c->kind[c->aux[i]] == K_DO) return NONE; // fall through
+        case K_IF: case K_ELSE: case K_FOR: case K_DO: case K_SWITCH: case K_CASE: case K_DEFAULT:
+        case K_RETURN: case K_BREAK: case K_CONTINUE: case K_GOTO:
+            return !c->stmt[i] ? (block ? E_SEMI : E_UNEXPECTED) : k == K_CASE && c->kind[i + 1] == ':' ? E_EXPR : NONE;
+        case ';': return e == NONE || block || b == B_STRUCT || (paren && e && c->kind[e - 1] == K_FOR) ? NONE : E_UNEXPECTED;
+        case ',': return paren && c->kind[i + 1] == ')' ? E_UNEXPECTED : NONE;
+        case '.': case '[': return c->role[i] != N_SEP || c->isdecl[i] || designator(c, i) ? NONE : E_EXPR;
+        case T_ELLIPSIS: return paren && c->pk[e] == P_PARAMS && c->kind[i + 1] == ')' ? NONE : E_UNEXPECTED;
+        case K_STATIC_ASSERT: return c->stmt[i] || p == ';' || p == '}' || p == T_EOF || (p == '{' && b == B_STRUCT) ? NONE : E_UNEXPECTED;
+        case '{':
+            if (c->bk[i] != B_INIT || init) return NONE;
+            return (p == '=' && c->role[i - 1] == N_SEP) || (p == ')' && c->role[c->match[i - 1]] == N_LITERAL) ? NONE : E_UNEXPECTED;
+        case K_VOID: if (paren && p == '(' && c->kind[i + 1] == ')') return NONE; // no parameters
+    }
+    return is_decl_word(k) && !c->isdecl[i] ? E_UNEXPECTED : NONE;
+}
+
 PASS(ex_closers, S_TOK) {
+    uint wrong = misplaced(c, i);
+    if (wrong != NONE) fail(c, i, wrong);
     if (!is_close(c->kind[i]) || !i) return;
     uint q = c->role[i - 1], m = c->match[i], r = c->role[m];
-    if (is_infix(q) || is_prefix(q)) fail(c, i, E_EXPR);
+    bool cast = c->kind[i - 1] == ')' && c->role[c->match[i - 1]] == N_CAST; // without an operand
+    if (is_infix(q) || is_prefix(q) || cast) fail(c, i, E_EXPR);
     else if (m == i - 1 && (r == N_GROUP || r == N_INDEX || (c->pk[m] == P_CTRL))) fail(c, i, E_EXPR);
 }
 

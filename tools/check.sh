@@ -7,6 +7,10 @@ mkdir -p target/tmp
 TMP="$(pwd -W 2>/dev/null || pwd)/target/tmp"
 export TMP TEMP="$TMP"
 cargo build --release
+# On the CPU first: an endless loop on the GPU can freeze the computer.
+python tools/cpu.py target/release/arccc.exe --c99 --fuzz 500 tests/c/*
+python tools/cpu.py target/release/arccc.exe --c11 --fuzz 500 tests/c11/*
+python tools/cpu.py target/release/arccc.exe --fuzz 500 tests/c23/*
 cargo test --no-fail-fast
 python tools/fuzz.py target/release/arccc.exe "${1:-200}" "${2:-1}"
 python tools/ppfuzz.py target/release/arccc.exe 60 "${2:-1}"

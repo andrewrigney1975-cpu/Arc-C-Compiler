@@ -33,7 +33,7 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 ## Status
 
-The eight milestones of C99 are done. C23 is in progress behind `-std=c23`: its literals and preprocessor work, and the rest is planned as [milestones 9 to 11](docs/DESIGN.md#12-milestones). What works:
+The eight milestones of C99 are done. C23 is in progress behind `-std=c23`: its literals, preprocessor, and declarations work, and the rest is planned as [milestones 9 to 11](docs/DESIGN.md#12-milestones). What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
@@ -113,9 +113,15 @@ sh tools/check.sh
 This runs the unit tests, then compares random programs, random macros, and the installed Windows headers with
 Clang. Set `ARCCC_CLANG` to choose the Clang.
 
-**Take care when changing kernels.** A kernel that does not finish makes Windows reset the graphics driver. Several
-resets in a row may freeze the whole computer, so save your work and do not rerun a kernel that hangs.
-`tools/models/` can run kernels on the CPU instead; see the testing section of the design document.
+**Take care when changing kernels.** A kernel that never ends can freeze the whole computer, above all when its process
+is killed. Run changed kernels on the CPU first:
+
+```
+python tools/cpu.py target/release/arccc.exe --fuzz 500 tests/c23/*.c
+```
+
+If `arccc` warns that the GPU is stuck, leave it running, save your work, and restart Windows.
+See the testing section of the design document.
 
 ## Licence
 

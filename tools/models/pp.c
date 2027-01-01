@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     RUN(S_ASM, text_emit(c, 0));
     RUN(S_TU, unit_tokens(c, 0));
     RUN(S_LEX, name_intern(c->st, c->src, c->lkind, c->lpos, c->llen, c->name_tok, c->lval, c->link));
-    RUN(S_NAME, name_classify(c->st, c->src, c->lpos, c->llen, c->name_tok, c->name_kind));
+    RUN(S_NAME, name_classify(c->st, c->src, c->lpos, c->llen, c->name_tok, c->name_kind, c->link));
     RUN(S_TOK, text_fill(c, 0));
     bool first = true;
     for (uint i = 0; i < COUNT(c->st, S_TOK); i++) {

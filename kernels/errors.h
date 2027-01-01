@@ -54,6 +54,9 @@
     X(E_MACRO_SIZE, "macro '%' expands to too much text") \
     X(E_PACK, "invalid #pragma pack at '%'") \
     X(E_PACK_DEPTH, "#pragma pack(push) is nested too deeply at '%'") \
+    X(E_ASSERT, "static assertion failed") \
+    X(E_ASSERT_TEXT, "static assertion failed: %") \
+    X(E_ALIGN, "invalid alignment for '%'") \
     X(E_PRAGMA, "#pragma pack inside '%' is not supported yet")
 #define X(code, text) code,
 enum { E_NONE, ERRORS(X) };

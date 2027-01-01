@@ -44,6 +44,8 @@ enum {
     K_SIGNED = KW(23), K_SIZEOF = KW(24), K_STATIC = KW(25), K_STRUCT = KW(26), K_SWITCH = KW(27),
     K_TYPEDEF = KW(28), K_UNION = KW(29), K_UNSIGNED = KW(30), K_VOID = KW(31), K_VOLATILE = KW(32),
     K_WHILE = KW(33), K_BOOL = KW(34), K_COMPLEX = KW(35), K_IMAGINARY = KW(36),
+    K_STATIC_ASSERT = KW(37), K_ALIGNAS = KW(38), K_ALIGNOF = KW(39), K_NORETURN = KW(40), K_TRUE = KW(41), K_FALSE = KW(42),
+    K_VA = KW(43), // the address of a function's first variable argument, for <stdarg.h>
 };
 
 // Words of the `link` table.
@@ -213,7 +215,7 @@ inline bool is_type_word(uint k) {
 }
 inline bool is_qualifier(uint k) { return k == K_CONST || k == K_VOLATILE || k == K_RESTRICT; }
 inline bool is_storage(uint k) {
-    return k == K_TYPEDEF || k == K_EXTERN || k == K_STATIC || k == K_AUTO || k == K_REGISTER || k == K_INLINE;
+    return k == K_TYPEDEF || k == K_EXTERN || k == K_STATIC || k == K_AUTO || k == K_REGISTER || k == K_INLINE || k == K_NORETURN || k == K_ALIGNAS;
 }
 inline bool is_decl_word(uint k) { return is_type_word(k) || is_qualifier(k) || is_storage(k); }
 
@@ -271,6 +273,18 @@ static uint size_of(constant Ctx *c, uint t) {
     }
 }
 
+// Alignment of a type. aux2 of a struct's '{' has its alignment, and above 16 bits what _Alignas
+// in it demands even if it is packed.
+static uint align_of(constant Ctx *c, uint t, bool demanded) {
+    for (;;) {
+        if (IS_PTR(t)) return demanded ? 1 : 8;
+        if (t < TY_REC) return demanded ? 1 : basic_size(t);
+        uint rec = t - TY_REC;
+        if (c->ty_kind[rec] != R_ARRAY) return !is_struct(c, t) ? 1 : demanded ? max(c->aux2[rec] >> 16, 1u) : c->aux2[rec] & 0xffff;
+        t = c->ty_child[rec];
+    }
+}
+
 // The type `*p` has; TY_NONE if p is not a pointer or array.
 inline uint pointee(constant Ctx *c, uint t) {
     if (IS_PTR(t)) return t - PTR;
@@ -287,6 +301,7 @@ inline uint pointee(constant Ctx *c, uint t) {
 #define DF_PARAM 16
 #define DF_MEMBER 32
 #define DF_ABSTRACT 64 // type name in a cast or sizeof
+#define DF_ALIGNED 128 // has _Alignas
 enum { D_NONE, D_VAR, D_FUNC, D_TYPEDEF, D_PARAM, D_MEMBER, D_ENUMC, D_ABSTRACT, D_TAG }; // dcl_kind
 
 #define TAG 0x80000000u // added to a name to look among struct, union and enum tags
@@ -314,6 +329,19 @@ static uint first_dcl(constant Ctx *c, uint t) {
     while (a < b) { uint mid = (a + b) / 2; if (c->dcl_tok[mid] < t) a = mid + 1; else b = mid; }
     return a;
 }
+// Is this the '{' of a struct or union without a tag that is an unnamed member of another? Its
+// members then belong to the outer one as well.
+static bool is_anonymous(constant Ctx *c, uint b) {
+    if (c->link[L_STD] == STD_C99 || !b || c->enc[b] == NONE || c->bk[c->enc[b]] != B_STRUCT || c->bk[b] != B_STRUCT) return false;
+    return (c->kind[b - 1] == K_STRUCT || c->kind[b - 1] == K_UNION) && c->kind[c->match[b] + 1] == ';';
+}
+// Does row d belong to the struct at `brace`, directly or through such members?
+static bool belongs(constant Ctx *c, uint d, uint brace) {
+    if (c->dcl_kind[d] != D_MEMBER) return false;
+    uint b = c->enc[c->dcl_tok[d]];
+    while (b != brace && b != NONE && is_anonymous(c, b)) b = c->enc[b];
+    return b == brace;
+}
 // The first member at or after row d of the struct whose '{' is `brace`, or NONE.
 static uint next_member(constant Ctx *c, uint brace, uint d) {
     uint n = COUNT(c->st, S_DCL), end = c->match[brace];
@@ -332,7 +360,7 @@ typedef struct { uint tok, unprototyped, variadic; } Params;
 
 inline Params params_begin(constant Ctx *c, uint p) {
     Params q = {p + 1, false, false};
-    if (c->kind[p + 1] == ')') { q.unprototyped = true; q.tok = NONE; }
+    if (c->kind[p + 1] == ')') { q.unprototyped = c->link[L_STD] != STD_C23; q.tok = NONE; }
     else if (c->kind[p + 1] == K_VOID && c->kind[p + 2] == ')') q.tok = NONE;
     return q;
 }

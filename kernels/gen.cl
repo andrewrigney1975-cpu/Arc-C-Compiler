@@ -362,6 +362,13 @@ static uint var_offset(constant Ctx *c, uint dcl) { return c->dcl_loc[c->dcl_def
 
 static void emit_name(Out *o, uint t) {
     constant Ctx *c = o->c;
+    if (c->kind[t] == K_VA) { // just after the last named parameter
+        uint type = c->dcl_type[c->fn_dcl[c->fn[t] - 1]] - TY_REC, n = by_address(c, c->ty_child[type]);
+        Params q = params_begin(c, type);
+        while (params_next(c, &q) != NONE) n++;
+        mem(o, 1, 0x8d, RAX, RBP, 16 + 8 * n);
+        return;
+    }
     uint d = c->use[t];
     bool fixed = has_storage(c, d);
     if (c->dcl_kind[d] == D_FUNC) mem(o, 1, 0x8d, RAX, RIP, func_offset(c, d));
@@ -721,6 +728,7 @@ PASS(quiet_ranges, S_TOK) {
     else if (k == '[' && (c->isdecl[i] || c->role[i] == N_SEP)) { from = i; to = c->match[i]; }
     else if (k == '(' && (c->pk[i] == P_TYPE || c->pk[i] == P_PARAMS)) { from = i + (c->role[i] != N_NONE); to = c->match[i]; } // a cast's node is its '('
     else if (k == '{' && (c->bk[i] == B_STRUCT || c->bk[i] == B_ENUM)) { from = i; to = c->match[i]; }
+    else if (k == K_STATIC_ASSERT || k == K_ALIGNAS) { from = i; to = c->match[i + 1]; }
     else if (k == K_CASE) { from = i; for (to = i; !(c->kind[to] == ':' && c->lab[to]); to++) {} }
     if (from == NONE) return;
     atomic_inc(ATOMIC(c->t0[from]));
@@ -767,6 +775,7 @@ PASS(local_size, S_DCL) {
         size = size_of(c, c->dcl_type[i]);
         if (size == UNKNOWN || c->dcl_type[i] == TY_VOID) { fail(c, c->dcl_name[i], E_INCOMPLETE); size = 0; }
         size = (size + 7) & ~7u;
+        if (c->dcl_align[i] == 16) size += 8; // room to move it
     }
     c->dcl_size[i] = size;
 }
@@ -782,14 +791,16 @@ PASS(frames, S_FUNC) {
     c->fn_args[i] = 0;
 }
 PASS(local_offsets, S_DCL) {
-    if (c->dcl_size[i]) c->dcl_loc[i] = -(SAVED + c->dcl_loc[i] - c->fn_base[c->fn[c->dcl_tok[i]] - 1] + c->dcl_size[i]);
+    if (!c->dcl_size[i]) return;
+    uint down = SAVED + c->dcl_loc[i] - c->fn_base[c->fn[c->dcl_tok[i]] - 1] + c->dcl_size[i];
+    c->dcl_loc[i] = -(c->dcl_align[i] == 16 ? down & ~15u : down); // rbp is a multiple of 16
 }
 PASS(param_offsets, S_FUNC) {
     uint d = c->fn_dcl[i], k = by_address(c, c->ty_child[c->dcl_type[c->fn_dcl[i]] - TY_REC]);
     Params q = params_begin(c, c->dcl_type[d] - TY_REC);
     for (uint p = params_next(c, &q); p != NONE; p = params_next(c, &q)) {
         c->dcl_loc[p] = 16 + 8 * k++;
-        if (c->dcl_name[p] == NONE) fail(c, c->dcl_end[p], E_NAME);
+        if (c->dcl_name[p] == NONE && c->link[L_STD] != STD_C23) fail(c, c->dcl_end[p], E_NAME);
     }
 }
 PASS(frame_needs, S_TOK) {
@@ -873,6 +884,7 @@ PASS(data_sizes, S_DCL) {
         uint n = size_of(c, c->dcl_type[i]);
         if (n == UNKNOWN || c->dcl_type[i] == TY_VOID) { fail(c, c->dcl_name[i], E_INCOMPLETE); n = 0; }
         n = (n + 15) & ~15u;
+        if (c->dcl_align[i] > 16) n += c->dcl_align[i]; // room to move it
         *(c->kind[c->dcl_end[i]] == '=' ? &data : &bss) = n;
     }
     c->t_data[i] = data;
@@ -892,8 +904,9 @@ PASS(write_strings, S_TOK) {
 
 // Places variables: dcl_loc becomes an address relative to the image.
 PASS(data_places, S_DCL) {
-    if (has_storage(c, i) && c->dcl_def[i] == i)
-        c->dcl_loc[i] = c->kind[c->dcl_end[i]] == '=' ? c->link[L_DATA] + c->dcl_data[i] : c->link[L_BSS] + c->dcl_bss[i];
+    if (!has_storage(c, i) || c->dcl_def[i] != i) return;
+    uint at = c->kind[c->dcl_end[i]] == '=' ? c->link[L_DATA] + c->dcl_data[i] : c->link[L_BSS] + c->dcl_bss[i], align = max(c->dcl_align[i], 1u);
+    c->dcl_loc[i] = (at + align - 1) & ~(align - 1);
 }
 PASS(write_data, S_EXPR) {
     uint t = c->ex_tok[i], ty = c->ini_ty[t], own = c->ini_own[t];

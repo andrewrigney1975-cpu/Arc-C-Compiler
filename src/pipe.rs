@@ -15,6 +15,8 @@ pub struct Pipe {
     caps: [u32; SLOTS],
     /// Tables in `Ctx` order, for `dump`.
     order: Vec<&'static str>,
+    /// What `dump` left out, for tools/models/compile.c.
+    left: String,
     sizes: Buffer,
     used: usize,
     /// Slots whose group count is already in `sizes`.
@@ -43,7 +45,7 @@ impl Pipe {
         for &(slot, n) in counts { slots[slot as usize].1 = n as u32; }
         st.reset(gpu, &slots)?;
         Ok(Pipe {
-            gpu: gpu.clone(), st, rec: gpu.recorder()?, tables: HashMap::new(), caps: *caps, order: vec![],
+            gpu: gpu.clone(), st, rec: gpu.recorder()?, tables: HashMap::new(), caps: *caps, order: vec![], left: String::new(),
             sizes: gpu.alloc(3 * MAX_SIZES)?, used: 0, sized: HashMap::new(), scans: vec![], compacts: vec![], sorts: vec![],
         })
     }
@@ -74,6 +76,9 @@ impl Pipe {
         Ok(())
     }
 
+    /// Lists a step for the CPU if recording has stopped.
+    fn note(&mut self, step: std::fmt::Arguments) { if self.rec.stopped() { self.left += &format!("{step}\n"); } }
+
     /// `run` for kernels written with the PASS macro.
     pub fn pass(&mut self, slot: u32, kernel: &'static str, arg: u32) -> Result<()> {
         self.run(slot, kernel, &format!("ctx {arg}"))
@@ -83,13 +88,17 @@ impl Pipe {
     pub fn run_scaled(&mut self, slot: u32, shift: u32, kernel: &'static str, args: &str) -> Result<()> {
         let (i, pass) = (self.next_size(), self.rec.passes());
         self.rec.single("size_pass", crate::args![&self.st.buf, pass, slot, WG << shift, slot, &self.sizes, i as u32])?;
-        self.launch(i, kernel, args)
+        self.launch(i, kernel, args)?;
+        self.note(format_args!("run {slot} {shift} {kernel} {args}"));
+        Ok(())
     }
 
     /// Runs a kernel as one work-item. The kernel must check the state itself.
     pub fn one(&mut self, kernel: &'static str, args: &str) -> Result<()> {
         let a = arg_list(&self.st, &self.tables, args);
-        self.rec.single(kernel, &a)
+        self.rec.single(kernel, &a)?;
+        self.note(format_args!("one 0 0 {kernel} {args}"));
+        Ok(())
     }
 
     /// Declares that a pass changed the item count of `slot`.
@@ -107,7 +116,9 @@ impl Pipe {
     /// fit its tables, this and all later passes do nothing.
     pub fn run(&mut self, slot: u32, kernel: &'static str, args: &str) -> Result<()> {
         let i = self.size(slot)?;
-        self.launch(i, kernel, args)
+        self.launch(i, kernel, args)?;
+        self.note(format_args!("run {slot} 0 {kernel} {args}"));
+        Ok(())
     }
 
     /// Computes the group count for `slot`, unless it is still known.
@@ -128,7 +139,9 @@ impl Pipe {
     pub fn run_custom(&mut self, sizer: &'static str, kernel: &'static str, args: &str) -> Result<()> {
         let i = self.next_size();
         self.rec.single(sizer, crate::args![&self.st.buf, &self.sizes, i as u32])?;
-        self.launch(i, kernel, args)
+        self.launch(i, kernel, args)?;
+        self.note(format_args!("custom 0 0 {kernel} {args}"));
+        Ok(())
     }
 
     /// Exclusive prefix sum; the total becomes the count of slot `total`.
@@ -137,6 +150,7 @@ impl Pipe {
         scan.size(&mut self.rec, &self.st, slot, total)?;
         scan.record(&mut self.rec, &self.st, slot, total, &self.tables[input], &self.tables[output])?;
         self.scans.push(scan);
+        self.note(format_args!("scan {slot} {total} {input} {output}"));
         self.resized(total);
         Ok(())
     }
@@ -146,6 +160,7 @@ impl Pipe {
         let c = Compact::new(&self.gpu, self.cap(slot))?;
         c.record(&mut self.rec, &self.st, slot, out_slot, &self.tables[vals], &self.tables[flags], &self.tables[out])?;
         self.compacts.push(c);
+        self.note(format_args!("compact {slot} {out_slot} {vals} {flags} {out}"));
         // If the list overflowed, no later pass may run: its rows are incomplete.
         self.recheck();
         self.size(out_slot)?;
@@ -158,6 +173,7 @@ impl Pipe {
         let s = Sort::new(&self.gpu, self.cap(slot), hist_slot)?;
         s.record(&mut self.rec, &self.st, slot, total, &self.tables[keys], &self.tables[vals], bits)?;
         self.sorts.push(s);
+        self.note(format_args!("sort {slot} {bits} {keys} {vals}"));
         self.resized(hist_slot);
         self.resized(total);
         Ok(())
@@ -165,7 +181,7 @@ impl Pipe {
 
     /// Submits everything and returns the final status with the tables.
     pub fn finish(self) -> Result<(Status, Done)> {
-        let Pipe { gpu, st, rec, tables, order, scans, compacts, sorts, sizes, .. } = self;
+        let Pipe { gpu, st, rec, tables, order, left, scans, compacts, sorts, sizes, .. } = self;
         let cmds = rec.finish()?;
         cmds.run()?;
         drop((scans, compacts, sorts, sizes)); // not before the run
@@ -177,6 +193,7 @@ impl Pipe {
                 out.extend(gpu.read_bytes(b, b.len() * 4)?);
             }
             std::fs::write(file, out).unwrap_or_else(|e| panic!("{file}: {e}"));
+            std::fs::write(format!("{file}.passes"), left).unwrap_or_else(|e| panic!("{file}.passes: {e}"));
         }
         Ok((st.read(&gpu)?, Done { gpu, tables }))
     }

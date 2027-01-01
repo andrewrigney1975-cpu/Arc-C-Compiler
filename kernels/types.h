@@ -44,8 +44,9 @@ static bool fold(uint op, uint t, ulong a, ulong b, ulong *out) {
 // The member named by token t in the struct whose record is `rec`, or NONE.
 static uint find_member(constant Ctx *c, uint rec, uint t) {
     if (c->kind[rec] != '{') return NONE;
-    for (uint d = next_member(c, rec, first_dcl(c, rec)); d != NONE; d = next_member(c, rec, d + 1))
-        if (c->dcl_name[d] != NONE && c->val[c->dcl_name[d]] == c->val[t]) return d;
+    uint n = COUNT(c->st, S_DCL), end = c->match[rec];
+    for (uint d = first_dcl(c, rec); d < n && c->dcl_tok[d] < end; d++)
+        if (c->dcl_name[d] != NONE && c->val[c->dcl_name[d]] == c->val[t] && belongs(c, d, rec)) return d;
     return NONE;
 }
 
@@ -158,6 +159,9 @@ static void type_call(constant Ctx *c, uint t) {
 // Types one node whose children are already typed.
 static void type_node(constant Ctx *c, uint t) {
     uint r = c->role[t], k = c->kind[t], l = c->lc[t], x = c->rc[t];
+    // Every operand must exist. Earlier passes should have made sure of that.
+    bool left = is_infix(r) || is_postfix(r), right = is_infix(r) || is_prefix(r) || r == N_GROUP || r == N_INDEX;
+    if ((left && l == NONE) || (right && x == NONE) || (r == N_COND && (c->role[x] != N_COLON || c->lc[x] == NONE || c->rc[x] == NONE))) { fail(c, t, E_EXPR); return; }
     // Stay silent about operands that already have an error.
     if (l != NONE && c->ty[l] == TY_NONE && c->role[l] != N_ARG && c->role[l] != N_COLON) return;
     if (x != NONE && c->ty[x] == TY_NONE && c->role[x] != N_ARG && c->role[x] != N_COLON) return;
@@ -176,6 +180,7 @@ static void type_node(constant Ctx *c, uint t) {
             return;
         }
         case N_ID: {
+            if (k == K_VA) { c->ty[t] = PTR + TY_CHAR; return; }
             uint d = c->use[t];
             if (d == NONE) return;
             if (c->dcl_kind[d] == D_ENUMC) {
@@ -230,7 +235,7 @@ static void type_node(constant Ctx *c, uint t) {
             uint of = r == N_SIZEOF ? c->ty[x] : c->dcl_type[c->t2x[c->ds_end[c->t2x[t + 2]]]], n = size_of(c, of);
             if (n == UNKNOWN) { fail(c, t, E_OPERANDS); return; }
             c->ty[t] = TY_ULLONG;
-            set_const(c, t, n);
+            set_const(c, t, k == K_ALIGNOF ? align_of(c, of, false) : n);
             return;
         }
         case N_NEG: case N_PLUS: case N_NOT:

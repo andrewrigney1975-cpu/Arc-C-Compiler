@@ -234,6 +234,8 @@ pub fn dump_request() -> Option<(&'static str, &'static str)> {
 
 impl Recorder {
     pub fn passes(&self) -> u32 { self.passes }
+    /// Did a `dump_request` stop the recording?
+    pub fn stopped(&self) -> bool { self.stopped }
 
     fn bind(&mut self, name: &'static str, group: u32, args: &[Arg]) -> Result<Handle> {
         let k = self.gpu.kernel(name)?;
@@ -311,6 +313,10 @@ impl Drop for Recorder {
     fn drop(&mut self) { unsafe { zeCommandListDestroy(self.list); } }
 }
 
+/// The largest program takes less than a second.
+const PATIENCE_NS: u64 = 15_000_000_000;
+const NOT_READY: u32 = 1;
+
 /// A finished command list, which can be submitted repeatedly.
 pub struct Commands(Recorder);
 impl Commands {
@@ -319,6 +325,14 @@ impl Commands {
         let mut list = self.0.list;
         let _lock = memory_lock();
         ze!(zeCommandQueueExecuteCommandLists(q, 1, &mut list, ptr::null_mut()))?;
+        // Windows resets the GPU for some faults, but not for a kernel that merely loops. Nothing can
+        // stop that one, and ending the process meanwhile has frozen the computer, so only warn.
+        if unsafe { zeCommandQueueSynchronize(q, PATIENCE_NS) } == NOT_READY {
+            let text = format!("arccc: the GPU has been busy for {} s. A kernel may be in an endless loop.\n\
+                Do NOT stop process {}: that can freeze the computer. Save your work and restart Windows.\n", PATIENCE_NS / 1_000_000_000, std::process::id());
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+            self.print_stuck();
+        }
         ze!(zeCommandQueueSynchronize(q, u64::MAX)).inspect_err(|_| self.print_stuck())
     }
 

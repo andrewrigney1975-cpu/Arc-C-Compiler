@@ -277,3 +277,32 @@ PASS(inc_scan, S_DIR) {
 
 // Asks the host for headers. Errors do not count until all of them are here.
 ONCE(need_files) { if (COUNT(c->st, S_REQ)) c->st[ST_STATE] = STATE_NEED_FILES; }
+
+// ---- Attributes ----------------------------------------------------------------
+// C23 lets a compiler ignore every [[attribute]], so they are taken out before parsing. `[[`
+// can mean nothing else. One that never ends stays, and is an error later.
+#define ATTRIBUTE_TOKENS 4096
+PASS(attr_clear, S_TOK) { c->t1[i] = 1; }
+PASS(attr_mark, S_TOK) {
+    uint n = COUNT(c->st, S_TOK);
+    if (c->kind[i] != '[' || i + 1 >= n || c->kind[i + 1] != '[') return;
+    uint depth = 0, end = i;
+    for (; end < n && end - i < ATTRIBUTE_TOKENS && c->kind[end] != T_EOF; end++) {
+        uint k = c->kind[end];
+        depth += is_open(k);
+        if (is_close(k) && --depth == 0) break;
+    }
+    if (end == n || depth || c->kind[end - 1] != ']') return;
+    for (uint p = i; p <= end; p++) c->t1[p] = 0;
+}
+// t2 is now each token's new place.
+PASS(attr_units, S_TU) { c->tu_tok[i] = c->t2[c->tu_tok[i]]; }
+PASS(attr_move, S_TOK) {
+    if (!c->t1[i]) return;
+    uint to = c->t2[i];
+    c->t3[to] = c->t0[i];
+    c->depth[to] = c->at[i];
+    c->match[to] = c->tflag[i];
+}
+ONCE(attr_count) { COUNT(c->st, S_TOK) = COUNT(c->st, S_TMP); }
+PASS(attr_back, S_TOK) { c->t0[i] = c->t3[i]; c->at[i] = c->depth[i]; c->tflag[i] = c->match[i]; }

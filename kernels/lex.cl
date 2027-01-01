@@ -210,11 +210,17 @@ GROUP_KERNEL lex_emit(global const uint *st, global const uchar *mark, global co
 // Which slot a colliding name gets depends on timing, so IDs may be compared
 // for equality but must never influence output.
 
-constant char keyword_list[37][12] = {
+constant char keyword_list[43][15] = {
     "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
     "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
     "while", "_Bool", "_Complex", "_Imaginary",
+    "_Static_assert", "_Alignas", "_Alignof", "_Noreturn", // from C11 on
+    "true", "false", // from C23 on
+};
+// Other spellings, all from C23 on.
+constant struct { char name[14]; uchar kind; } keyword_names[5] = {
+    {"bool", K_BOOL}, {"static_assert", K_STATIC_ASSERT}, {"alignas", K_ALIGNAS}, {"alignof", K_ALIGNOF}, {"__arccc_va", K_VA},
 };
 
 kernel void name_size(global uint *st) {
@@ -247,14 +253,16 @@ GROUP_KERNEL name_intern(global const uint *st, global const uchar *src, global 
 }
 
 GROUP_KERNEL name_classify(global const uint *st, global const uchar *src, global const uint *pos,
-                           global const ushort *len, global const uint *name_tok, global uchar *name_kind) {
+                           global const ushort *len, global const uint *name_tok, global uchar *name_kind, global const uint *link) {
     uint s = item();
     if (s >= COUNT(st, S_NAME)) return;
     uint t = name_tok[s], found = T_ID;
     if (t == NONE) return;
-    if (len[t] <= 10)
-        for (uint k = 0; k < 37; k++)
-            if (text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
+    uint std = link[L_STD], known = std == STD_C23 ? 43 : std ? 41 : 37;
+    if (len[t] <= 14) {
+        for (uint k = 0; k < known; k++) if (text_is(src, pos[t], len[t], keyword_list[k])) found = KW(k);
+        for (uint k = 0; k < 5 && std == STD_C23; k++) if (text_is(src, pos[t], len[t], keyword_names[k].name)) found = keyword_names[k].kind;
+    }
     name_kind[s] = found;
 }
 

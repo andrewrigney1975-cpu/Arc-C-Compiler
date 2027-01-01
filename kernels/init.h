@@ -8,11 +8,13 @@ inline uint literal_dcl(constant Ctx *c, uint t) { return c->t2x[c->ds_end[c->t2
 // expression is typed. Types are worked out in one place this way: the code for
 // it is huge, and calling it as a function hangs the GPU (see common.h).
 enum { WAIT, DONE, NEED };
+// A step may look at earlier expressions again, but must meet new ones in source order. So all
+// up to `typed` are done, every NEED gets further than the last one, and the work ends.
 typedef struct { uint want, typed, round; } Work; // round 0: everything is typed already
 
 inline bool typed(Work *w, uint root) {
     w->want = root;
-    return !w->round || w->typed == root;
+    return !w->round || (w->typed != NONE && root <= w->typed);
 }
 
 // Works out the integer constant expression ending before token `end`.
@@ -40,6 +42,10 @@ static uint init_end(constant Ctx *c, uint t) {
 // idx is the member's DCL row, or NONE after the last.
 typedef struct { uint ty, off, idx, count, end; } Level;
 
+// Unnamed bit-fields take no value. Members of an anonymous struct have offsets within the outer one.
+inline bool takes_none(constant Ctx *c, uint d) { return c->dcl_name[d] == NONE && c->kind[c->dcl_end[d]] == ':'; }
+inline uint member_offset(constant Ctx *c, uint d) { return c->dcl_name[d] == NONE ? 0 : c->dcl_off[d]; }
+
 static Level level(constant Ctx *c, uint ty, uint off, uint end) {
     Level l = {ty, off, 0, 1, end};
     uint k = rec_kind(c, ty);
@@ -47,7 +53,7 @@ static Level level(constant Ctx *c, uint ty, uint off, uint end) {
     else if (k == R_STRUCT || k == R_UNION) {
         uint b = ty - TY_REC;
         l.idx = c->kind[b] == '{' ? next_member(c, b, first_dcl(c, b)) : NONE;
-        while (l.idx != NONE && c->dcl_name[l.idx] == NONE) l.idx = next_member(c, b, l.idx + 1);
+        while (l.idx != NONE && takes_none(c, l.idx)) l.idx = next_member(c, b, l.idx + 1);
         l.count = NONE;
     }
     return l;
@@ -56,7 +62,7 @@ static void level_step(constant Ctx *c, Level *l) {
     uint k = rec_kind(c, l->ty);
     if (k == R_STRUCT || k == R_UNION) {
         do l->idx = k == R_UNION || l->idx == NONE ? NONE : next_member(c, l->ty - TY_REC, l->idx + 1);
-        while (l->idx != NONE && c->dcl_name[l->idx] == NONE);
+        while (l->idx != NONE && takes_none(c, l->idx));
     } else l->idx++;
 }
 
@@ -127,12 +133,18 @@ static uint walk(constant Ctx *c, Work *w, Walk *q, uint ty, uint owner, bool pl
                 if (l->idx == NONE) STOP(p + 1, E_MEMBER)
                 p += 2;
             }
+            if (k != R_ARRAY && c->enc[c->dcl_tok[l->idx]] != l->ty - TY_REC) { // in an anonymous member: enter that first
+                uint b = c->enc[c->dcl_tok[l->idx]];
+                while (c->enc[b] != l->ty - TY_REC) b = c->enc[b];
+                l->idx = c->t2x[c->match[b] + 1];
+                p -= 2;
+            }
             q->chain = c->kind[p] != '=';
             q->p = p + !q->chain;
             if (!q->chain) continue;
             if (q->n == 16) STOP(p, E_TOO_COMPLEX)
             uint sub = k == R_ARRAY ? c->ty_child[l->ty - TY_REC] : c->dcl_type[l->idx];
-            uint off = l->off + (k == R_ARRAY ? l->idx * size_of(c, sub) : c->dcl_off[l->idx]);
+            uint off = l->off + (k == R_ARRAY ? l->idx * size_of(c, sub) : member_offset(c, l->idx));
             if (q->n == 1) q->elements = max(q->elements, l->idx + 1);
             s[q->n++] = level(c, sub, off, NONE);
             continue;
@@ -149,7 +161,7 @@ static uint walk(constant Ctx *c, Work *w, Walk *q, uint ty, uint owner, bool pl
             off += l->idx * size_of(c, sub);
         } else if (k == R_STRUCT || k == R_UNION) {
             sub = c->dcl_type[l->idx];
-            off += c->dcl_off[l->idx];
+            off += member_offset(c, l->idx);
             bits = c->dcl_bits[l->idx];
         }
         bool group = rec_kind(c, sub) == R_ARRAY || is_struct(c, sub), text = text_array(c, sub);

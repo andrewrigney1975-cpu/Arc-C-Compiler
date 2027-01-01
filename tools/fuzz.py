@@ -7,6 +7,7 @@ Each lost device is a GPU reset, and many in quick succession can hang Windows,
 so the run stops at the first one. `arccc --time` names the pass.
 """
 import os, random, subprocess, sys, tempfile
+import gpu
 CLANG = os.environ.get("ARCCC_CLANG", r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin\compiler\clang.exe")
 # Intel's Clang links against its own libraries.
 LIB = os.path.normpath(os.path.join(os.path.dirname(CLANG), "..", "..", "lib"))
@@ -223,7 +224,7 @@ def main():
             if clang(["-std=c99", level, "-ffp-model=precise", "-ffp-contract=off", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src]): break
             print(f"seed {seed}: Clang hangs at {level}", flush=True)
         else: sys.exit(f"stopped at seed {seed}: no Clang result to compare with  {src}")
-        r = subprocess.run([exe, src, "-o", a], capture_output=True, text=True)
+        r = gpu.run([exe, src, "-o", a], text=True)
         if r.returncode:
             print(f"seed {seed}: arccc failed: {r.stderr.strip()[:200]}  {src}", flush=True); bad += 1
             if "0x70000001" in r.stderr:

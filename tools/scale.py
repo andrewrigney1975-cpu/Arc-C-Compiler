@@ -7,6 +7,7 @@ stops as soon as something is wrong or a pass runs for long enough to worry
 about a GPU reset. A failing input is kept.
 """
 import os, re, subprocess, sys, tempfile, time
+from gpu import run as run_arccc
 from fuzz import CLANG, LIB, Gen
 FIRST_SEED = 900000
 LONG_PASS = 400 # ms; Windows resets the GPU after about 2 s
@@ -35,7 +36,7 @@ def main():
     src, a, b = (os.path.join(d, x) for x in ("scale.c", "a.exe", "b.exe"))
     for mb in map(float, sys.argv[2:] or ["1", "4", "16", "64"]):
         text, count = program(min(int(mb * (1 << 20)), LIMIT - 65536)); open(src, "w", newline="\n").write(text)
-        t = time.time(); r = subprocess.run([exe, src, "-o", a, "--time"], capture_output=True, text=True, timeout=300); ours = time.time() - t
+        t = time.time(); r = run_arccc([exe, src, "-o", a, "--time"], text=True); ours = time.time() - t
         if r.returncode: sys.exit(f"{mb:g} MB: arccc failed: {r.stderr[-300:]}  {src}")
         gpu = re.findall(r"GPU time ([\d.]+) ms", r.stderr); passes = re.findall(r"^\s*([\d.]+) ms\s+(\d+) x (\S+)", r.stderr.split("GPU time")[-1], re.M)
         t = time.time(); subprocess.run([CLANG, "-std=c99", "-O0", "-ffp-model=precise", "-ffp-contract=off", "-w", f"-L{LIB}", "-llegacy_stdio_definitions", "-o", b, src], check=True); theirs = time.time() - t

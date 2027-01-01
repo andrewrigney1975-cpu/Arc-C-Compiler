@@ -57,7 +57,7 @@ TOK    uint   t2x use ty_child ty_n
 TOK    uchar  ty_kind
 DS     uint   ds_tok ds_end ds_flags ds_base ds_ref
 DCL    uint   dcl_tok dcl_ds dcl_name dcl_type dcl_end dcl_scope dcl_def dcl_off dcl_size
-DCL    uint   dcl_bits dcl_loc dcl_imp dcl_data dcl_bss t_data t_bss
+DCL    uint   dcl_align dcl_bits dcl_loc dcl_imp dcl_data dcl_bss t_data t_bss
 DCL    uchar  dcl_kind
 DCL    uint   sy_key sy_dcl sy_inv sy_link
 TREE   uint   tree

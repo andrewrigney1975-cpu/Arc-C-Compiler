@@ -73,19 +73,32 @@ static bool ready(constant Ctx *c, uint lo, uint hi, uint self, uint round) {
     return true;
 }
 
-// Alignment of a type; struct alignments are in aux2.
-static uint align_of(constant Ctx *c, uint t) {
-    for (;;) {
-        if (IS_PTR(t)) return 8;
-        if (t < TY_REC) return basic_size(t);
-        uint rec = t - TY_REC;
-        if (c->ty_kind[rec] != R_ARRAY) return is_struct(c, t) ? c->aux2[rec] : 1;
-        t = c->ty_child[rec];
+// Finds the strictest _Alignas among the specifiers in row ds; 0 if there is none.
+static uint demanded(constant Ctx *c, Work *w, uint ds, uint *out) {
+    *out = 0;
+    if (ds == NONE || !(c->ds_flags[ds] & DF_ALIGNED)) return DONE;
+    for (uint p = c->ds_tok[ds]; p < c->ds_end[ds]; p++) {
+        uint k = c->kind[p];
+        if (k == '{') p = c->match[p];
+        if (k != K_ALIGNAS) continue;
+        uint open = p + 1, close = c->match[open];
+        long v;
+        if (c->pk[open] == P_TYPE) {
+            uint ty = c->dcl_type[c->t2x[c->ds_end[c->t2x[open + 1]]]];
+            if (w->round && pending(c, ty, false, w->round)) return WAIT;
+            if (size_of(c, ty) == UNKNOWN) { fail(c, open + 1, E_INCOMPLETE); return DONE; }
+            v = align_of(c, ty, false);
+        } else if (int_constant(c, w, close, E_NOT_CONST, &v) == NEED) return NEED;
+        uint size = v;
+        if (v < 0 || v > 4096 || (size & (size - 1))) { fail(c, open + 1, E_ALIGN); size = 0; }
+        *out = max(*out, size);
+        p = close;
     }
+    return DONE;
 }
 
 // Lays out a struct or union the way Clang does for Windows. Its `{` has the packing.
-typedef struct { uint d, off, size, align, unit, unit_at, used; } Layout; // unit: the open bit-field unit
+typedef struct { uint d, off, size, align, unit, unit_at, used, must; } Layout; // unit: the open bit-field unit; must: from _Alignas
 
 static uint layout(constant Ctx *c, Work *w, Layout *s, uint t) {
     bool is_union = c->ty_kind[t] == R_UNION;
@@ -93,7 +106,12 @@ static uint layout(constant Ctx *c, Work *w, Layout *s, uint t) {
     for (; s->d != NONE; s->d = next_member(c, t, s->d + 1)) {
         uint d = s->d, ty = c->dcl_type[d], at = c->dcl_name[d] == NONE ? c->dcl_tok[d] : c->dcl_name[d], end = c->dcl_end[d];
         if (pending(c, ty, false, w->round)) return WAIT;
-        uint sz = size_of(c, ty), al = min(align_of(c, ty), most);
+        uint own, state = demanded(c, w, c->dcl_ds[d], &own);
+        if (state != DONE) return state;
+        uint sz = size_of(c, ty), natural = align_of(c, ty, false), must = max(own, align_of(c, ty, true));
+        if (own && (own < natural || c->kind[end] == ':')) fail(c, at, E_ALIGN);
+        uint al = max(min(natural, most), must);
+        s->must = max(s->must, must);
         if (sz == UNKNOWN && open_array(c, d) != NONE && next_member(c, t, d + 1) == NONE && !is_union) sz = 0; // flexible array
         if (sz == UNKNOWN || ty == TY_VOID || rec_kind(c, ty) == R_FUNC) { fail(c, at, E_INCOMPLETE); sz = 0; al = 1; }
         if (c->kind[end] == ':') {
@@ -129,8 +147,15 @@ static uint layout(constant Ctx *c, Work *w, Layout *s, uint t) {
         }
         s->size = max(s->size, s->off);
     }
-    c->aux2[t] = s->align;
-    c->ty_n[t] = max((s->size + s->align - 1) & ~(s->align - 1), 1u);
+    uint align = max(s->align, s->must), step = max(min(align, most), s->must);
+    c->aux2[t] = align | (s->must > 1 ? s->must << 16 : 0);
+    c->ty_n[t] = max((s->size + step - 1) & ~(step - 1), 1u);
+    // Members of anonymous members are found in this struct, so their offsets count from here.
+    for (uint d = next_member(c, t, first_dcl(c, t)); d != NONE; d = next_member(c, t, d + 1)) {
+        if (c->dcl_name[d] != NONE || c->kind[c->dcl_end[d]] == ':') continue;
+        uint inner = c->dcl_type[d] - TY_REC;
+        for (uint e = first_dcl(c, inner); e < d; e++) if (belongs(c, e, inner)) c->dcl_off[e] += c->dcl_off[d];
+    }
     c->aux[t] = w->round;
     return DONE;
 }
@@ -166,7 +191,7 @@ static bool resolve_row(constant Ctx *c, uint t, uint round) {
     uint k = c->kind[t], a = 0, next = 0, p = t + 1, state;
     bool is_enum = k == '{' && c->bk[t] == B_ENUM, is_struct = k == '{' && c->bk[t] == B_STRUCT;
     Work w = {NONE, NONE, round};
-    Layout s = {NONE, 0, 0, 1, 0, 0, 0};
+    Layout s = {NONE, 0, 0, 1, 0, 0, 0, 1};
     Walk q;
     if (is_struct) s.d = next_member(c, t, first_dcl(c, t));
     else if (k != '[' && !is_enum) { // an array whose initialiser decides its size
@@ -197,4 +222,19 @@ PASS(resolve, S_REC) {
         c->link[L_PENDING] = arg;
         if (arg == ROUNDS) fail(c, c->rec_tok[i], E_TOO_COMPLEX);
     }
+}
+
+// Alignment of variables beyond what every one gets. Runs once all expressions are typed.
+PASS(alignments, S_DCL) {
+    uint k = c->dcl_kind[i], ty = c->dcl_type[i], own, at = c->dcl_name[i] == NONE ? c->dcl_tok[i] : c->dcl_name[i];
+    Work w = {NONE, NONE, 0};
+    c->dcl_align[i] = 0;
+    if (c->dcl_ds[i] == NONE || k == D_MEMBER || k == D_ABSTRACT) return;
+    demanded(c, &w, c->dcl_ds[i], &own);
+    if (k != D_VAR) { if (c->ds_flags[c->dcl_ds[i]] & DF_ALIGNED) fail(c, at, E_ALIGN); return; }
+    uint natural = align_of(c, ty, false);
+    if (own && own < natural) fail(c, at, E_ALIGN);
+    own = max(own, natural);
+    if (own > 16 && !has_storage(c, i)) fail(c, at, E_UNSUPPORTED); // the frame is aligned to 16
+    c->dcl_align[i] = own;
 }

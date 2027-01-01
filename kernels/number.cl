@@ -62,6 +62,7 @@ static ulong number(constant Ctx *c, uint t, uint *type, uint *err) {
 }
 
 PASS(numbers, S_TOK) {
+    if (c->kind[i] == K_TRUE || c->kind[i] == K_FALSE) { c->num_val[i] = c->kind[i] == K_TRUE; c->num_ty[i] = TY_BOOL; }
     if (c->kind[i] != T_NUM) return;
     uint ty = TY_INT, err;
     c->num_val[i] = number(c, i, &ty, &err);

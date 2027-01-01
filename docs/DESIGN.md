@@ -377,6 +377,10 @@ is recorded 24 times. Rounds with nothing left to do cost about a microsecond.
 **Bit-fields in arithmetic.** The width decides, not the declared type, as in Clang **[tested]**: under 32 bits gives `int`, 32
 bits gives `int` or `unsigned`, and wider fields keep their type. Results of `=`, `+=` and prefix `++` follow the same rule.
 
+**C11 and C23 declarations.** `[[attributes]]` are cut out of the token list before parsing. Members of an anonymous struct are found by scanning the outer
+one, and their offsets count from it. `ex_closers` rejects every misplaced keyword, `;`, or bracket before typing starts, because later passes rely on it.
+Limits: a local variable is aligned to at most 16 bytes, and old-style parameter lists (`int f(a) int a;`) are not supported.
+
 **Structs.** Layout follows Clang's rules for Windows, including bit-fields and `#pragma pack`, because Windows C code expects it. Members are found by scanning the
 struct's declarations. Tags share the symbol table with ordinary names but have a separate key.
 
@@ -440,6 +444,11 @@ correctly, but declare things with language extensions that the parser does not 
   random programs as one file and compares the output.
 - **Replay:** `ARCCC_DUMP=pass=file` saves every table just before a pass, and `tools/models/replay.c` runs that pass on the
   CPU, where a wrong index traps and an order dependence shows. This separates our bugs from the GPU compiler's.
+- **CPU first:** `tools/cpu.py` runs every pass after the preprocessor on the CPU, in both row orders, and compares the program with
+  Clang's. With `--fuzz` it also compiles damaged copies, which must end without a wrong index. A watchdog names a pass that does not end.
+  New kernels must pass this before they run on the GPU.
+- **Endless loops:** Windows resets the GPU after some faults, but a kernel that merely loops ran for over two minutes without one. Ending its process
+  was followed by a freeze of the whole machine. So the host and the test scripts warn and wait; they never kill `arccc`.
 - **Lost device:** run once with `--time`, which names the pass that did not finish. Never bisect by rerunning: a script
   that did so was running when the whole machine froze.
 - **Determinism:** the same input must give identical bytes on repeated runs.
@@ -465,7 +474,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M10 | `typeof`, `auto`, `constexpr`, `nullptr`, enums with a chosen type | Random programs using them match Clang |
 | M11 | `_BitInt` up to 64 bits, `#embed`, C23 library additions | As M10; the C23 gaps left are listed here |
 
-M1 to M9.1 are done. The rest of M9 to M11 is planned:
+M1 to M9.2 are done. The rest of M9 to M11 is planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.

@@ -234,7 +234,7 @@ fn lex(p: &mut Pipe) -> Result<()> {
 /// Gives each new name in LEX its ID, and finds the keywords.
 fn names(p: &mut Pipe) -> Result<()> {
     p.run(LEX, "name_intern", "st src lkind lpos llen name_tok lval link")?;
-    p.run(NAME, "name_classify", "st src lpos llen name_tok name_kind")
+    p.run(NAME, "name_classify", "st src lpos llen name_tok name_kind link")
 }
 
 /// Checks tables whose rows were handed out one by one.
@@ -334,7 +334,7 @@ impl Compiler {
     pub fn compile(&self, sources: &[Source]) -> Result<Outcome> { self.compile_with(sources, &Options::default()) }
 
     pub fn compile_with(&self, sources: &[Source], options: &Options) -> Result<Outcome> {
-        self.build(sources, options, compile_passes, |d, s| d.bytes("out", s.count[OUT as usize] as usize))
+        self.build(sources, options, |p| compile_passes(p, options.std), |d, s| d.bytes("out", s.count[OUT as usize] as usize))
             .map(|r| match r { Ok(image) => Outcome::Executable(image), Err(text) => Outcome::Errors(text) })
     }
 
@@ -411,7 +411,8 @@ fn read_requests(d: &Done, s: &Status) -> Result<Vec<Request>> {
     Ok(list)
 }
 
-fn compile_passes(p: &mut Pipe) -> Result<()> {
+fn compile_passes(p: &mut Pipe, std: Std) -> Result<()> {
+    if std == Std::C23 { attributes(p)?; }
     syntax(p)?;
     for phase in 0..2 { declarations(p, phase)?; }
     resolve_types(p)?;
@@ -430,6 +431,19 @@ fn checkpoint(p: &mut Pipe, last: bool) -> Result<()> {
 fn tree(p: &mut Pipe, slot: u32, source: u32) -> Result<()> {
     for level in 1..=6 { p.run_scaled(slot, 4 * level, "tree_build", &format!("ctx {}", level | source << 4))?; }
     Ok(())
+}
+
+/// Takes C23 attributes out of the program.
+fn attributes(p: &mut Pipe) -> Result<()> {
+    p.pass(TOK, "attr_clear", 0)?;
+    p.pass(TOK, "attr_mark", 0)?;
+    p.scan(TOK, TMP, "t1", "t2")?;
+    p.pass(TU, "attr_units", 0)?;
+    p.pass(TOK, "attr_move", 0)?;
+    p.one("attr_count", "ctx 0")?;
+    p.recheck();
+    p.pass(TOK, "attr_back", 0)?;
+    p.pass(TOK, "text_fill", 0)
 }
 
 /// Brackets and statement structure.
@@ -508,6 +522,7 @@ fn expressions(p: &mut Pipe) -> Result<()> {
     for round in 1..=ROUNDS { p.pass(REC, "resolve", round)?; }
     checkpoint(p, false)?;
     p.pass(EXPR, "ex_types", 0)?;
+    p.pass(DCL, "alignments", 0)?;
     p.pass(TOK, "init_place", 0)?;
     p.pass(EXPR, "ex_context", 0)?;
     p.pass(EXPR, "init_check", 0)?;

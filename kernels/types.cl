@@ -23,6 +23,12 @@ static void type_context(constant Ctx *c, uint root) {
         if (ret == TY_VOID && got != TY_VOID) fail(c, before, E_RETURN);
         else convert(c, root, ret, before);
     } else if (k == '(' && c->pk[before] == P_CTRL && c->kind[before - 1] != K_FOR) {
+        uint q = c->kind[before - 1];
+        if (q == K_STATIC_ASSERT || q == K_ALIGNAS) {
+            if (!is_num(c, root) || !is_int(c->ty[root])) fail(c, before + 1, E_NOT_CONST);
+            else if (q == K_STATIC_ASSERT && !c->cval[root]) fail(c, c->kind[after] == ',' ? after + 1 : before - 1, c->kind[after] == ',' ? E_ASSERT_TEXT : E_ASSERT);
+            return;
+        }
         if (c->kind[before - 1] == K_SWITCH) {
             if (!is_int(got)) fail(c, before + 1, E_OPERANDS);
             else convert(c, root, promote(got), before);

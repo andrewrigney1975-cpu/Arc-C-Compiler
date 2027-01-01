@@ -5,6 +5,7 @@ Without names it takes the C library and windows.h. Both compilers get the same
 directories and macros, and Clang does without its own extensions.
 """
 import os, re, subprocess, sys, tempfile
+import gpu
 from ppfuzz import CLANG, FLAGS, tokens
 LIBRARY = """assert ctype errno fenv float inttypes iso646 limits locale math setjmp signal stdarg stdbool stddef stdint stdio stdlib string
     time wchar wctype process io conio direct malloc tchar sys/types sys/stat winsock2 windows""".split()
@@ -24,7 +25,7 @@ def main():
     for name in names:
         path = os.path.join(d, name.replace("/", "_") + ".c"); open(path, "w").write(f"#include <{name}.h>\nint last = __LINE__;\n")
         theirs = subprocess.run([CLANG, *FLAGS, "-w", "-nostdinc", "-undef", *["-U" + x for x in EXTENSIONS], *shared, path], capture_output=True)
-        ours = subprocess.run([exe, "-E", "-nostdinc", *shared, path], capture_output=True, timeout=300)
+        ours = gpu.run([exe, "-E", "-nostdinc", *shared, path])
         want, got = tokens(theirs.stdout), tokens(ours.stdout); total += len(want)
         if ours.returncode or theirs.returncode: print(f"{name}: failed  {(ours.stderr or theirs.stderr)[:300].decode(errors='replace')}", flush=True)
         elif want != got: print(f"{name}: differs at token {next((i for i, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))}  {path}", flush=True)

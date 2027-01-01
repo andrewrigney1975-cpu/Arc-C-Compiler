@@ -5,6 +5,7 @@ With --cpu only the lexer runs on the GPU, and tools/models/pp.c does the rest,
 in both orders. Lines that Clang rejects are taken out before the comparison.
 """
 import os, random, re, subprocess, sys, tempfile, time
+import gpu
 CLANG = os.environ.get("ARCCC_CLANG", r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin\compiler\clang.exe")
 C23 = "--c23" in sys.argv
 if C23: sys.argv.remove("--c23")
@@ -131,9 +132,9 @@ def main():
         want = tokens(want); total += len(want); outs = []
         if cpu:
             dump = os.path.join(d, "t.bin")
-            subprocess.run([exe, STD, "-E", path], capture_output=True, env={**os.environ, "ARCCC_DUMP": f"lex_flags={dump}"})
+            gpu.run([exe, STD, "-E", path], env={**os.environ, "ARCCC_DUMP": f"lex_flags={dump}"})
             runs = [subprocess.run([cpu, dump, *o], capture_output=True, timeout=120) for o in ([], ["backwards"])]
-        else: runs = [subprocess.run([exe, STD, "-E", path], capture_output=True, timeout=300)]
+        else: runs = [gpu.run([exe, STD, "-E", path])]
         what = None
         for r in runs:
             got = tokens(r.stdout)

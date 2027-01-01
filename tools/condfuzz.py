@@ -7,6 +7,7 @@ arguments: C leaves the first open, and Clang expands the name after it in the
 second, which C does not ask for and arccc does not do.
 """
 import os, random, re, subprocess, sys, tempfile
+import gpu
 from ppfuzz import CLANG
 NAMES = ["A", "B", "C", "D", "E", "F1", "F2", "G1", "G2", "N0", "U1", "U2"]
 START = """#define LP (
@@ -56,7 +57,7 @@ def main():
             if not wrong: break
             for n in wrong: lines[n - 1] = "#elif 0" if lines[n - 1].startswith("#elif") else "#if 0"
             replaced += len(wrong)
-        b = subprocess.run([exe, "-E", path], capture_output=True, text=True, timeout=120)
+        b = gpu.run([exe, "-E", path], text=True)
         if a.returncode or b.returncode or a.stdout.split() != b.stdout.split():
             bad += 1; print(f"seed {seed}: {b.stderr.strip()[:200] or 'a different branch'}  {path}", flush=True)
             if "0x70000001" in b.stderr: sys.exit("stopped: the GPU was reset")

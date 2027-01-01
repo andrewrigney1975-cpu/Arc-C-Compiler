@@ -1,4 +1,4 @@
-//! Compiles every program in tests/c (C99) and tests/c23 (C23) with arccc and with Clang, then compares
+//! Compiles every program in tests/c (C99), tests/c11 and tests/c23 with arccc and with Clang, then compares
 //! exit code and output. A directory is
 //! compiled as one multi-file program. Set ARCCC_CLANG to choose the Clang.
 use arccc::compile::*;
@@ -19,11 +19,11 @@ fn programs_behave_as_with_clang() {
     let c = Compiler::new().unwrap();
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let mut failures = vec![];
-    let mut entries: Vec<_> = ["tests/c", "tests/c23"].iter().flat_map(|d| fs::read_dir(d).unwrap()).map(|e| e.unwrap().path()).collect();
+    let mut entries: Vec<_> = ["tests/c", "tests/c11", "tests/c23"].iter().flat_map(|d| fs::read_dir(d).unwrap()).map(|e| e.unwrap().path()).collect();
     entries.sort();
     assert!(!entries.is_empty());
     for path in entries {
-        let std = if path.starts_with("tests/c23") { ("-std=c23", Std::C23) } else { ("-std=c99", Std::C99) };
+        let std = if path.starts_with("tests/c23") { ("-std=c23", Std::C23) } else if path.starts_with("tests/c11") { ("-std=c11", Std::C11) } else { ("-std=c99", Std::C99) };
         let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
         let mut files = if path.is_dir() {
             fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "c")).collect()

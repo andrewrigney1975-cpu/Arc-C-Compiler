@@ -252,7 +252,7 @@ static bool names_type(constant Ctx *c, uint t, uint phase) {
 
 static uint paren_kind(constant Ctx *c, uint t, uint phase) {
     uint q = t ? c->kind[t - 1] : 0, first = t + 1, k = c->kind[first];
-    if (q == K_IF || q == K_WHILE || q == K_FOR || q == K_SWITCH) return P_CTRL;
+    if (q == K_IF || q == K_WHILE || q == K_FOR || q == K_SWITCH || q == K_STATIC_ASSERT) return P_CTRL;
     if (k == ')') return P_NONE; // a call or an empty parameter list
     if (q == ')' && c->match[t - 1] != NONE) {
         // `(*f)(int)` has parameters, `(int)(char)x` is two casts.
@@ -263,13 +263,13 @@ static uint paren_kind(constant Ctx *c, uint t, uint phase) {
     bool type = names_type(c, first, phase) || is_storage(k);
     if (q == T_ID && c->enc[t] == NONE) return P_PARAMS;
     if (q == T_ID || q == ')' || (q != K_SIZEOF && is_type_word(q))) return type || k == T_ELLIPSIS ? P_PARAMS : P_NONE;
-    return type ? P_TYPE : P_NONE;
+    return type ? P_TYPE : q == K_ALIGNAS ? P_CTRL : P_NONE;
 }
 
 static bool decl_start(constant Ctx *c, uint t, uint phase, uint *flags) {
     uint k = c->kind[t], e = c->enc[t], p = t ? c->kind[t - 1] : T_EOF;
     *flags = 0;
-    if (k == T_EOF || k == ';' || is_close(k)) return false;
+    if (k == T_EOF || k == ';' || is_close(k) || k == K_STATIC_ASSERT) return false;
     if (e == NONE) {
         *flags = DF_FILE;
         return p == T_EOF || p == ';' || (p == '}' && c->bk[c->match[t - 1]] == B_FUNC);
@@ -302,6 +302,11 @@ PASS(ds_flag, S_TOK) {
     // Enumerators declare a name without a declaration of their own.
     c->t3[i] = k == T_ID && e != NONE && c->bk[e] == B_ENUM && (c->kind[i - 1] == ',' || i == e + 1);
     c->isdecl[i] = c->t3[i];
+    if (k == T_STR && e != NONE && e && c->kind[e - 1] == K_STATIC_ASSERT) { // its message is no expression
+        uint p = i;
+        while (c->kind[p - 1] == T_STR) p--;
+        c->isdecl[i] = c->kind[p - 1] == ',';
+    }
     c->t2x[i] = c->use[i] = NONE;
     c->ty_kind[i] = R_NOTHING;
     c->ty_n[i] = UNKNOWN;
@@ -329,7 +334,16 @@ PASS(ds_walk, S_DS) {
     c->ds_ref[i] = NONE;
     for (;; t++) {
         uint k = c->kind[t], bit = 0;
-        if (is_qualifier(k) || k == K_INLINE || k == K_AUTO || k == K_REGISTER) {}
+        if (k == K_ALIGNAS) {
+            flags |= DF_ALIGNED;
+            if (c->kind[t + 1] != '(') { fail(c, t + 1, E_LPAREN); return; }
+            c->isdecl[t++] = 1;
+            uint close = c->match[t];
+            if (c->pk[t] == P_TYPE) c->isdecl[t] = c->isdecl[close] = 1;
+            t = close;
+            continue;
+        }
+        if (is_qualifier(k) || k == K_INLINE || k == K_AUTO || k == K_REGISTER || k == K_NORETURN) {}
         else if (k == K_TYPEDEF) flags |= DF_TYPEDEF;
         else if (k == K_EXTERN) flags |= DF_EXTERN;
         else if (k == K_STATIC) flags |= DF_STATIC;
@@ -374,7 +388,11 @@ PASS(ds_walk, S_DS) {
     c->ds_flags[i] = flags | ctx;
     c->ds_base[i] = base;
     if (ctx & (DF_PARAM | DF_ABSTRACT)) { c->t3[t] = 1; c->t2x[t] = i; return; }
-    if (c->kind[t] == ';') return; // declares only a tag
+    if (c->kind[t] == ';') { // declares only a tag, or an anonymous member
+        uint r = c->ds_ref[i];
+        if (r != NONE && c->kind[t - 1] == '}' && is_anonymous(c, c->match[t - 1])) { c->t3[t] = 1; c->t2x[t] = i; }
+        return;
+    }
     for (;;) {
         uint first = c->kind[t];
         if (first != T_ID && first != '*' && first != '(' && !(first == ':' && (ctx & DF_MEMBER))) { fail(c, t, E_NAME); return; }
@@ -470,7 +488,7 @@ PASS(dcl_walk, S_DCL) {
     else if (flags & DF_MEMBER) ok = after == ',' || after == ';' || after == ':';
     else ok = after == ',' || after == ';' || after == '=' || (body && func);
     if (!ok) { fail(c, r, name == NONE ? E_NAME : E_UNEXPECTED); return; }
-    if (name == NONE && !(flags & (DF_PARAM | DF_ABSTRACT)) && !((flags & DF_MEMBER) && after == ':')) { fail(c, r, E_NAME); return; }
+    if (name == NONE && !(flags & (DF_PARAM | DF_ABSTRACT)) && !((flags & DF_MEMBER) && (after == ':' || t == r && after == ';' && start == t))) { fail(c, r, E_NAME); return; }
     c->dcl_name[i] = name;
     c->dcl_type[i] = ty;
     c->dcl_end[i] = r;

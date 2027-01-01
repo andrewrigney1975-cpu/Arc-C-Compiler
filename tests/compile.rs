@@ -200,3 +200,23 @@ fn newer_c_needs_the_option() {
     }
     assert_eq!(error(Std::C11, "int main(void){return sizeof u'a' == 2 ? 0b1 : 0;}"), "t.c:1:42: error: invalid numeric constant '0b1'");
 }
+
+#[test]
+fn misplaced_tokens_are_errors() {
+    // Each of these once sent a kernel to a wrong row or into an endless loop.
+    let c = Compiler::new().unwrap();
+    for (text, want) in [
+        ("int main(void) { int n = 0 for (;;) {} return n; }", "1:28: error: expected ';' before 'for'"),
+        ("int a[] = {1, 2; 3}; int main(void) { return 0; }", "1:16: error: unexpected ';'"),
+        ("int f(int, ); int main(void) { return 0; }", "1:10: error: unexpected ','"),
+        ("static_assert(1 == 2, \"no good\"); int main(void) { return 0; }", "1:23: error: static assertion failed: \"no good\""),
+        ("static_assert(0); int main(void) { return 0; }", "1:1: error: static assertion failed"),
+        ("alignas(3) int x; int main(void) { return x; }", "1:9: error: invalid alignment for '3'"),
+        ("alignas(2) int x; int main(void) { return x; }", "1:16: error: invalid alignment for 'x'"),
+        ("int f() { return 1; } int main(void) { return f(2); }", "1:49: error: too many arguments at '2'"),
+        ("struct t { char c; alignas(8) alignas(2 * 2) int v : 3; }; int main(void) { return 0; }", "1:50: error: invalid alignment for 'v'"),
+    ] {
+        let got = c.compile_with(&[src("t.c", text)], &Options { std: Std::C23, ..Default::default() }).unwrap();
+        assert_eq!(got, Outcome::Errors(format!("t.c:{want}\n")), "{text}");
+    }
+}
