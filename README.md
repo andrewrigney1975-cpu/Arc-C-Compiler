@@ -1,6 +1,6 @@
 # arccc
 
-A C99 compiler that runs on the GPU. Every stage, from reading characters to writing the `.exe`, is an OpenCL C
+A C compiler that runs on the GPU: C99, and most of C11 and C23. Every stage, from reading characters to writing the `.exe`, is an OpenCL C
 kernel running on an Intel Arc A770. The programs it produces are ordinary Windows x86-64 executables that run on
 the CPU.
 
@@ -33,7 +33,9 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 ## Status
 
-All planned milestones are done: C99, and behind `-std=c23` most of C23, with its literals, preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto`, `nullptr`, `#embed`, `_BitInt` up to 64 bits and most of its library. C11 has `_Generic`. The [design document](docs/DESIGN.md#12-milestones) lists the gaps. What works:
+C99 is the default. `-std=c11` adds the language features of C11, including `_Generic`. `-std=c23` adds those of C23: its literals,
+preprocessor, declarations, `constexpr`, typed enums, `typeof`, `auto`, `nullptr`, `#embed`, `_BitInt` up to 64 bits, and most of its library.
+Work continues on very large tables and on the gaps in the library, as [milestone 12](docs/DESIGN.md#12-milestones). What works:
 
 - The full preprocessor
 - Integers and floating point, pointers, arrays, structs, unions, bit-fields, enums, and function pointers
@@ -41,14 +43,14 @@ All planned milestones are done: C99, and behind `-std=c23` most of C23, with it
 - All control flow, including `switch` and `goto`
 - Variadic functions, initialisers, and compound literals
 - Programs made of several files, compiled and linked in one step
-- arccc's own C99 library headers, built into the compiler. The functions come from `msvcrt.dll` and `ucrtbase.dll`
+- arccc's own library headers, built into the compiler. The functions come from `msvcrt.dll` and `ucrtbase.dll`
 
 What does not:
 
 - Optimisation of the generated code, and debug information
 - Object files and libraries. All sources are compiled together
-- C11 and later, and Microsoft or GNU extensions. Microsoft's own headers preprocess correctly but do not compile
-- `<complex.h>`, `<fenv.h>`, and `<tgmath.h>`
+- Microsoft or GNU extensions. Microsoft's own headers preprocess correctly but do not compile
+- `<complex.h>`, `<fenv.h>`, `<tgmath.h>`, and `<uchar.h>`. Threads and atomics
 - Reporting more than the first error in each source file
 
 ## Results
@@ -84,7 +86,8 @@ to use another one.
 ## Usage
 
 ```
-arccc FILE.c... [-o OUT.exe] [-I DIR]... [-D NAME[=VALUE]]... [-nostdinc] [--time]
+arccc FILE.c... [-o OUT.exe] [-I DIR]... [-D NAME[=VALUE]]... [-nostdinc]
+                [-std=c99|c11|c17|c23] [--time]
 arccc -E FILE.c... [-o OUT]    print the preprocessed tokens
 arccc --tokens FILE.c...       print the token table
 arccc bench                    time the GPU primitives

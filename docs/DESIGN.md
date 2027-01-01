@@ -18,7 +18,7 @@ Statements marked **[estimate]** are reasoning, and need measuring before we rel
 | D7 | V1 diagnostics report only the first error in each file, with line and column. |
 | D8 | Strictly C99 until M7. No GNU or MSVC extensions before then. |
 
-**Not goals for v1:** optimised output, C11 and later, inline assembly, debug info, `.obj`/`.lib`
+**Not goals for v1:** optimised output, C11 and later (since added), inline assembly, debug info, `.obj`/`.lib`
 files, `windows.h`, and beating CPU compilers on one small file.
 
 ## 2. Target machine
@@ -497,8 +497,11 @@ correctly, but declare things with language extensions that the parser does not 
 | M11.1 | C23 library additions | Results match independent checks; the gaps left are listed here |
 | M11.2 | `#embed` | Matches Clang |
 | M11.3 | `_BitInt` up to 64 bits | Random programs using it match Clang |
+| M12.1 | Large tables of structs, or with designators, placed in parallel | Random tables match Clang; no pass grows with the length of a table |
+| M12.2 | `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, and the rest of `<wchar.h>` and `<wctype.h>` | Matches Clang, or independent checks where its library lacks them |
+| M12.3 | The missing library functions listed under M11 | As M12.2 |
 
-All of these are done:
+M0 to M11.3 are done:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
