@@ -21,9 +21,9 @@ PASS(lex_flags, S_LEX) {
     c->l1[i] = i;
 }
 
-constant char directive_names[16][9] = {"define", "undef", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "pragma", "line", "ident",
-                                           "elifdef", "elifndef", "warning"}; // these three since C23
-constant uchar directive_kinds[16] = {PD_DEFINE, PD_UNDEF, PD_INCLUDE, PD_IF, PD_IFDEF, PD_IFNDEF, PD_ELIF, PD_ELSE, PD_ENDIF, PD_ERROR, PD_PRAGMA, PD_LINE, PD_NULL, PD_ELIFDEF, PD_ELIFNDEF, PD_NULL};
+constant char directive_names[17][9] = {"define", "undef", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "pragma", "line", "ident",
+                                           "elifdef", "elifndef", "warning", "embed"}; // these four since C23
+constant uchar directive_kinds[17] = {PD_DEFINE, PD_UNDEF, PD_INCLUDE, PD_IF, PD_IFDEF, PD_IFNDEF, PD_ELIF, PD_ELSE, PD_ENDIF, PD_ERROR, PD_PRAGMA, PD_LINE, PD_NULL, PD_ELIFDEF, PD_ELIFNDEF, PD_NULL, PD_INCLUDE};
 
 inline bool lex_is(constant Ctx *c, uint t, constant const char *s) { return text_is(c->src, c->lpos[t], c->llen[t], s); }
 
@@ -44,9 +44,10 @@ PASS(dir_parse, S_DIR) {
     while (!(c->lflag[end] & LF_LINE)) end++;
     if (n == end) kind = PD_NULL;
     else if (c->lval[n] != NONE)
-        for (uint k = 0; k < (c23 ? 16 : 13); k++) if (lex_is(c, n, directive_names[k])) kind = directive_kinds[k];
+        for (uint k = 0; k < (c23 ? 17 : 13); k++) if (lex_is(c, n, directive_names[k])) kind = directive_kinds[k];
     if (kind == PD_OTHER) { err = E_DIRECTIVE; etok = n; }
     body = min(n + 1, end);
+    if (kind == PD_INCLUDE && lex_is(c, n, "embed")) flags = IF_EMBED;
     if (kind == PD_DEFINE || kind == PD_UNDEF || kind == PD_IFDEF || kind == PD_IFNDEF || kind == PD_ELIFDEF || kind == PD_ELIFNDEF) {
         if (body == end || c->lval[body] == NONE) { err = E_MACRO_NAME; etok = body == end ? n : body; }
         else name = body++;
@@ -109,7 +110,7 @@ PASS(dir_parse, S_DIR) {
         if (flags & MF_FUNC && !err && body < end && c->lkind[end - 1] == '#') { err = E_MACRO; etok = end - 1; }
         if (c->lpos[d] < c->file_off[1]) { // the built-in file
             uint magic = lex_is(c, name, "__LINE__") ? MAGIC_LINE : lex_is(c, name, "__FILE__") ? MAGIC_FILE : lex_is(c, name, "defined") ? MAGIC_DEFINED : lex_is(c, name, "_Pragma") ? MAGIC_PRAGMA
-                       : lex_is(c, name, "__has_include") ? MAGIC_HAS_INCLUDE : lex_is(c, name, "__has_c_attribute") ? MAGIC_HAS_ATTRIBUTE : 0;
+                       : lex_is(c, name, "__has_include") ? MAGIC_HAS_INCLUDE : lex_is(c, name, "__has_embed") ? MAGIC_HAS_EMBED : lex_is(c, name, "__has_c_attribute") ? MAGIC_HAS_ATTRIBUTE : 0;
             flags |= magic << 4;
         }
     }
@@ -264,7 +265,13 @@ ONCE(pools) {
 PASS(inc_scan, S_DIR) {
     if (c->dir_kind[i] != PD_INCLUDE || c->dir_body[i] >= c->dir_end[i]) return;
     uint body = c->dir_body[i], first = c->lkind[body], pos = c->lpos[body] + 1, len = 0, style = '"';
-    if (first == T_STR && c->llen[body] > 1 && c->src[pos - 1] == '"' && c->src[pos + c->llen[body] - 2] == '"') len = c->llen[body] - 2;
+    if (c->dir_flags[i] & IF_EMBED) { // with a macro in it the text may change, and the walk asks again
+        if (first != T_STR && first != '<') return;
+        uint last = c->dir_end[i] - 1;
+        style = ASK_EMBED;
+        pos--;
+        len = c->lpos[last] + c->llen[last] - pos;
+    } else if (first == T_STR && c->llen[body] > 1 && c->src[pos - 1] == '"' && c->src[pos + c->llen[body] - 2] == '"') len = c->llen[body] - 2;
     else if (first == '<') {
         style = '<';
         while (len < 1024 && c->src[pos + len] != '>' && c->src[pos + len] != '\n') len++;

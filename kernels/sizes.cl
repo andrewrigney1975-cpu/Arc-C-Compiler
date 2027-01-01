@@ -265,7 +265,12 @@ static bool resolve_row(constant Ctx *c, uint t, uint round) {
         a = c->dcl_type[k == '=' ? c->eroot[t] : literal_dcl(c, c->match[t - 1])] - TY_REC;
         if (pending(c, c->ty_child[a], false, round)) return false;
         if (size_of(c, c->ty_child[a]) == UNKNOWN) { fail(c, t, E_INIT); return true; }
-        walk_begin(c, &q, a + TY_REC, k == '=' ? t + 1 : t);
+        uint list = k == '=' ? t + 1 : t, close = c->match[list];
+        if (is_flat(c, list, a + TY_REC)) {
+            c->ty_n[a] = c->elem[close] - c->elem[list] + (c->kind[close - 1] != ',');
+            return true;
+        }
+        walk_begin(c, &q, a + TY_REC, list);
     }
     for (;;) {
         if (is_typeof) state = type_of(c, &w, t);

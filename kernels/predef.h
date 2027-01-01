@@ -18,6 +18,10 @@
 #if __STDC_VERSION__ >= 202311L
 #define __has_include 0
 #define __has_c_attribute 0
+#define __has_embed 0
+#define __STDC_EMBED_NOT_FOUND__ 0
+#define __STDC_EMBED_FOUND__ 1
+#define __STDC_EMBED_EMPTY__ 2
 #endif
 #define __arccc__ 1
 #define _WIN32 1

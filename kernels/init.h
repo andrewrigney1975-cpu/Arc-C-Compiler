@@ -72,6 +72,12 @@ static bool text_array(constant Ctx *c, uint ty) {
     return t == TY_CHAR || t == TY_UCHAR || t == TY_USHORT || t == TY_UINT; // what string literals consist of
 }
 
+// Is the initialiser at t, for an object of type ty, a flat list of numbers or pointers? See flat_clear.
+static bool is_flat(constant Ctx *c, uint t, uint ty) {
+    return c->kind[t] == '{' && c->bk[t] == B_INIT && !c->aux[t] && c->kind[t + 1] != '}' && rec_kind(c, ty) == R_ARRAY &&
+           is_scalar(c->ty_child[ty - TY_REC]) && !(c->kind[t + 1] == T_STR && text_array(c, ty));
+}
+
 // Assigns every expression of an initialiser a type and an offset within the
 // object. With `place` false it only counts the outermost elements.
 typedef struct { Level s[16]; uint n, p, elements, chain; } Walk; // chain: inside designators like [1].x

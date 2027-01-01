@@ -1,7 +1,7 @@
 //! Records the compiler pipeline. The host knows table sizes and pass order,
 //! but nothing about C: all decisions are made by the kernels.
 use crate::{gpu::*, pipe::{Done, Pipe}, prims::Sort};
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{collections::HashMap, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}};
 
 /// Slots and tables generated from `kernels/tables.txt`.
 #[allow(dead_code)]
@@ -91,6 +91,11 @@ impl Files {
             let row = &self.includes[from as usize];
             if row.iter().any(|r| r.0 == kind && r.1 == name) { continue; }
             let text = String::from_utf8_lossy(&name).into_owned();
+            if kind == u32::from(b'E') || kind == u32::from(b'H') {
+                let to = self.embed(from, &text, kind == u32::from(b'H'), options)?;
+                self.includes[from as usize].push((kind, name, to));
+                continue;
+            }
             let beside = Path::new(&self.list[from as usize].name).parent().map(|d| d.join(&text));
             let places = beside.filter(|_| kind == u32::from(b'"')).into_iter().chain(options.include_dirs.iter().map(|d| d.join(&text)));
             let mut found = None;
@@ -115,6 +120,168 @@ impl Files {
         if total > MAX_SOURCE { return Err(Error::Input(format!("sources and headers have {total} bytes; the limit is {MAX_SOURCE}"))); }
         Ok(())
     }
+}
+
+impl Files {
+    /// Answers `#embed text` with a file that holds the bytes as numbers, or `__has_embed(text)` with its value.
+    /// A mistake in the text becomes an `#error` in that file.
+    fn embed(&mut self, from: u32, text: &str, ask: bool, options: &Options) -> Result<Option<u32>> {
+        let mut found = None;
+        let bytes = match Embed::parse(text) {
+            Ok(e) => {
+                let beside = Path::new(&self.list[from as usize].name).parent().map(|d| d.join(&e.name));
+                let places = beside.filter(|_| e.quoted).into_iter().chain(options.include_dirs.iter().map(|d| d.join(&e.name)));
+                let Some(path) = places.into_iter().find(|p| p.is_file()) else { return Ok(if ask { Some(0) } else { None }) };
+                let fail = |x: std::io::Error| Error::Input(format!("{}: {x}", path.display()));
+                let mut file = std::fs::File::open(&path).map_err(fail)?;
+                file.seek(SeekFrom::Start(e.offset)).map_err(fail)?;
+                let mut data = vec![];
+                file.take(if ask { e.limit.min(1) } else { e.limit.min(MAX_SOURCE as u64) }).read_to_end(&mut data).map_err(fail)?;
+                found = Some(path);
+                if ask { return Ok(Some(if data.is_empty() { 2 } else { 1 })); }
+                e.numbers(&data)
+            }
+            Err(_) if ask => return Ok(Some(0)),
+            Err(why) => format!("#error {why} in #embed").into_bytes(),
+        };
+        let shown = found.map_or_else(|| format!("<embed in {}>", self.list[from as usize].name), |p| p.to_string_lossy().into_owned());
+        let key = format!("<embed> {shown} {text}");
+        if !self.by_name.contains_key(&key) { self.add(key.clone(), shown, bytes); }
+        Ok(Some(self.by_name[&key]))
+    }
+}
+
+/// What follows `#embed`, with its macros expanded.
+#[derive(Default)]
+struct Embed { name: String, quoted: bool, limit: u64, offset: u64, prefix: String, suffix: String, if_empty: String }
+
+impl Embed {
+    fn parse(text: &str) -> std::result::Result<Self, String> {
+        let mut e = Embed { limit: u64::MAX, quoted: text.starts_with('"'), ..Default::default() };
+        let close = if e.quoted { '"' } else { '>' };
+        let end = text.get(1..).and_then(|t| t.find(close)).ok_or("expected a file name")?;
+        e.name = text[1..end + 1].into();
+        let (mut rest, mut seen) = (skip_space(&text[end + 2..]), vec![]);
+        while !rest.is_empty() {
+            let n = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':').unwrap_or(rest.len());
+            let name = rest[..n].split("::").map(|w| w.strip_prefix("__").and_then(|w| w.strip_suffix("__")).unwrap_or(w)).collect::<Vec<_>>().join("::");
+            rest = skip_space(&rest[n..]);
+            if n == 0 || !rest.starts_with('(') { return Err(format!("unknown parameter {}", if n == 0 { rest } else { &name })); }
+            let len = group(rest).ok_or("expected ')'")?;
+            let value = rest[1..len - 1].to_string();
+            rest = skip_space(&rest[len..]);
+            if seen.contains(&name) { return Err(format!("repeated parameter {name}")); }
+            let number = || constant(&value).and_then(|v| u64::try_from(v).ok()).ok_or(format!("invalid value of {name}"));
+            match name.as_str() {
+                "limit" => e.limit = number()?,
+                "clang::offset" | "gnu::offset" => e.offset = number()?,
+                "prefix" => e.prefix = value,
+                "suffix" => e.suffix = value,
+                "if_empty" => e.if_empty = value,
+                _ => return Err(format!("unknown parameter {name}")),
+            }
+            seen.push(name);
+        }
+        Ok(e)
+    }
+
+    fn numbers(&self, data: &[u8]) -> Vec<u8> {
+        if data.is_empty() { return self.if_empty.clone().into_bytes(); }
+        let mut out = Vec::with_capacity(data.len() * 4 + self.prefix.len() + self.suffix.len() + 2);
+        out.extend_from_slice(self.prefix.as_bytes());
+        for (i, line) in data.chunks(32).enumerate() {
+            if i > 0 { out.push(b','); }
+            out.push(b'\n');
+            for (k, b) in line.iter().enumerate() {
+                if k > 0 { out.push(b','); }
+                out.extend_from_slice(b.to_string().as_bytes());
+            }
+        }
+        out.push(b'\n');
+        out.extend_from_slice(self.suffix.as_bytes());
+        out
+    }
+}
+
+/// Skips white space and comments.
+fn skip_space(text: &str) -> &str {
+    let t = text.trim_start();
+    match t.strip_prefix("/*").and_then(|r| r.find("*/").map(|n| &r[n + 2..])) { Some(r) => skip_space(r), None => t }
+}
+
+/// Length of the text from a '(' to its ')'.
+fn group(text: &str) -> Option<usize> {
+    let (mut depth, mut at, bytes) = (0, 0, text.as_bytes());
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => { depth -= 1; if depth == 0 { return Some(at + 1); } }
+            q @ (b'"' | b'\'') => { at += 1; while at < bytes.len() && bytes[at] != q { at += 1 + usize::from(bytes[at] == b'\\'); } }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => at += 1 + text[at + 2..].find("*/")? + 2,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The value of an integer constant expression whose macros are expanded.
+fn constant(text: &str) -> Option<i64> {
+    fn operand(t: &mut &str) -> Option<i64> {
+        *t = skip_space(t);
+        let first = t.chars().next()?;
+        if "+-~!".contains(first) {
+            *t = &t[1..];
+            let v = operand(t)?;
+            return match first { '-' => v.checked_neg(), '~' => Some(!v), '!' => Some(i64::from(v == 0)), _ => Some(v) };
+        }
+        if first == '(' {
+            *t = &t[1..];
+            let v = binary(t, 0)?;
+            *t = skip_space(t).strip_prefix(')')?;
+            return Some(v);
+        }
+        let n = t.find(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '_').unwrap_or(t.len());
+        let word = t[..n].replace('\'', "").to_lowercase();
+        if !first.is_ascii_digit() { if n == 0 { return None; } *t = &t[n..]; return Some(i64::from(word == "true")); }
+        *t = &t[n..];
+        let digits = word.trim_end_matches(['u', 'l']);
+        let (base, digits) = if let Some(d) = digits.strip_prefix("0x") { (16, d) } else if let Some(d) = digits.strip_prefix("0b") { (2, d) }
+            else if digits.len() > 1 && digits.starts_with('0') { (8, &digits[1..]) } else { (10, digits) };
+        i64::from_str_radix(digits, base).ok()
+    }
+    fn binary(t: &mut &str, level: usize) -> Option<i64> {
+        const LEVELS: [&[&str]; 10] = [&["||"], &["&&"], &["|"], &["^"], &["&"], &["==", "!="], &["<=", ">=", "<", ">"], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
+        if level == LEVELS.len() { return operand(t); }
+        let mut a = binary(t, level + 1)?;
+        loop {
+            *t = skip_space(t);
+            let longer = |op: &str| LEVELS.iter().flat_map(|l| l.iter()).any(|o| o.len() > op.len() && t.starts_with(o));
+            let Some(op) = LEVELS[level].iter().find(|op| t.starts_with(**op) && !longer(op)) else { break };
+            *t = &t[op.len()..];
+            let b = binary(t, level + 1)?;
+            a = match *op {
+                "||" => i64::from(a != 0 || b != 0), "&&" => i64::from(a != 0 && b != 0), "|" => a | b, "^" => a ^ b, "&" => a & b,
+                "==" => i64::from(a == b), "!=" => i64::from(a != b), "<=" => i64::from(a <= b), ">=" => i64::from(a >= b), "<" => i64::from(a < b), ">" => i64::from(a > b),
+                "<<" => a.checked_shl(u32::try_from(b).ok()?)?, ">>" => a.checked_shr(u32::try_from(b).ok()?)?,
+                "+" => a.checked_add(b)?, "-" => a.checked_sub(b)?, "*" => a.checked_mul(b)?, "/" => a.checked_div(b)?, _ => a.checked_rem(b)?,
+            };
+        }
+        if level == 0 {
+            if let Some(r) = t.strip_prefix('?') {
+                *t = r;
+                let yes = binary(t, 0)?;
+                *t = skip_space(t).strip_prefix(':')?;
+                let no = binary(t, 0)?;
+                return Some(if a != 0 { yes } else { no });
+            }
+        }
+        Some(a)
+    }
+    if text.len() > 1000 || text.matches('(').count() > 50 { return None; } // it would need too much stack
+    let mut t = text;
+    let v = binary(&mut t, 0)?;
+    skip_space(t).is_empty().then_some(v)
 }
 
 #[repr(C)]
@@ -517,6 +684,9 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     p.pass(TOK, "ex_tree", 0)?;
     p.compact(TOK, EXPR, "t2", "t1", "ex_tok")?;
     p.pass(DCL, "init_vars", 0)?;
+    p.pass(TOK, "flat_clear", 0)?;
+    p.pass(TOK, "flat_mark", 0)?;
+    p.scan(TOK, TMP, "t0", "elem")?;
     p.pass(TOK, "rec_flag", 0)?;
     p.compact(TOK, REC, "t2", "t1", "rec_tok")?;
     p.pass(DCL, "rec_clear", 0)?;
@@ -534,6 +704,7 @@ fn expressions(p: &mut Pipe, c23: bool) -> Result<()> {
     p.pass(EXPR, "ex_types", 0)?;
     p.pass(DCL, "alignments", 0)?;
     p.pass(TOK, "init_place", 0)?;
+    p.pass(TOK, "flat_place", 0)?;
     p.pass(EXPR, "ex_context", 0)?;
     p.pass(EXPR, "init_check", 0)?;
     checkpoint(p, false)

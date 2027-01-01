@@ -23,8 +23,13 @@ inline bool is_elif(uint k) { return k == PD_ELIF || k == PD_ELIFDEF || k == PD_
 #define MF_VARIADIC 2
 #define MF_PASTE 4
 #define MF_OPT 8 // has __VA_OPT__
+#define IF_EMBED 1 // of a PD_INCLUDE: it is #embed
 // Macros of the built-in file 0 whose value is computed: flags >> 4
-enum { MAGIC_NONE, MAGIC_LINE, MAGIC_FILE, MAGIC_DEFINED, MAGIC_PRAGMA, MAGIC_HAS_INCLUDE, MAGIC_HAS_ATTRIBUTE };
+enum { MAGIC_NONE, MAGIC_LINE, MAGIC_FILE, MAGIC_DEFINED, MAGIC_PRAGMA, MAGIC_HAS_INCLUDE, MAGIC_HAS_EMBED, MAGIC_HAS_ATTRIBUTE };
+
+// What the host is asked for: a header, as `"` or `<`, or with the whole text after #embed a file of numbers, or only whether that exists
+#define ASK_EMBED 'E'
+#define ASK_HAS_EMBED 'H'
 
 // Keys in the macro table that are not names
 #define KEY_ONCE 0x80000000 // | file
@@ -545,7 +550,7 @@ static void expand_step(constant Ctx *c, Ex *e) {
             return;
         }
         if (magic == MAGIC_DEFINED) { if (!e->text) e->defined = OP_DEFINED; dir = NONE; }
-        else if (magic >= MAGIC_HAS_INCLUDE) { if (!e->text) e->defined = magic == MAGIC_HAS_INCLUDE ? OP_INCLUDE : OP_ATTRIBUTE; dir = NONE; }
+        else if (magic >= MAGIC_HAS_INCLUDE) { if (!e->text) e->defined = magic == MAGIC_HAS_ATTRIBUTE ? OP_ATTRIBUTE : OP_INCLUDE; dir = NONE; }
         else if (magic && magic != MAGIC_PRAGMA) { append(c, e, &e->out, make_literal(c, e, 0, magic) | (t & F_SPACE)); return; }
         if (dir == NONE || busy || ((flags & MF_FUNC) && !before_paren(c, e))) { append(c, e, &e->out, t); return; }
         if (!(flags & MF_FUNC)) {
@@ -609,6 +614,12 @@ inline uint find_include(constant Ctx *c, uint file, uint style, uint pos, uint 
         if (n == len) return k;
     }
     return NONE;
+}
+
+// Adds token y to text that the host is to read, as far from token `last` as in the source.
+static void spell(constant Ctx *c, Made *m, uint y, uint last) {
+    if (last != NONE && c->lpos[y] != c->lpos[last] + c->llen[last]) make_char(c, m, ' ');
+    for (uint k = 0; k < c->llen[y]; k++) make_char(c, m, c->src[c->lpos[y] + k]);
 }
 
 inline void ask_for(constant Ctx *c, uint file, uint style, uint pos, uint len) {

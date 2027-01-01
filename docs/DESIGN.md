@@ -389,6 +389,10 @@ and `signed char` for each level of a type, up to 10 levels. `restrict` is ignor
 `case` can use it. It is still a variable with an address. Arrays and structs only have their values checked; their elements are not constants, as in C23.
 An enum's chosen type replaces `int` everywhere. An enum without one is always `int`, even if a value does not fit. Assigning to a `const` object is an error.
 
+**Initialisers.** One work-item walks each initialiser, at about 2 us per element. Flat lists of numbers or pointers, with neither inner braces nor
+designators, are instead placed in parallel, by numbering their commas with a scan: a table of a million bytes takes 12 ms of GPU time in all, where one of
+64,000 took 310 ms before **[tested]**. A very large table of structs, or with designators, still makes one pass long.
+
 **`typeof` and `auto`.** Each is a placeholder type and a row of the table of sizes and constants. Once its expression is typed, a pass over the
 declarations that use it puts the real type in place, so nothing after the rounds sees a placeholder. C23 gets 64 rounds instead of 24, because each
 `auto` may depend on the one before it; a longer chain is reported as too complex. An `auto` declares one plain name: `auto a = 1, b = 2;` and `auto *p`
@@ -490,7 +494,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M11.2 | `#embed` | Matches Clang |
 | M11.3 | `_BitInt` up to 64 bits | Random programs using it match Clang |
 
-M1 to M11.1 are done. M11.2 and M11.3 are planned:
+M1 to M11.2 are done. M11.3 is planned:
 
 - **M9.** C99 stays the default, because C23 changes the meaning of valid C99: `int f()` takes no arguments, and `bool` is a keyword.
   - From C11: `_Generic`, `_Static_assert`, `_Alignas`, `_Alignof`, `_Noreturn`, anonymous structs and unions, `u8""`, `u""` and `U""`.
@@ -503,6 +507,8 @@ M1 to M11.1 are done. M11.2 and M11.3 are planned:
   - In C23 `printf` and its relatives are wrappers. Formats without `%b` or lengths such as `w32` go straight to the DLL; others are printed one conversion at a time.
   - Static functions in headers are compiled into every program that includes them, used or not.
   - `aligned_alloc` fails for more than 16 bytes, because `free` could not release the result.
+  - `#embed` is an `#include` of a file that the host makes up, with the bytes as numbers. The GPU sends everything after `#embed`, with macros
+    expanded, and the host understands the parameters, including `clang::offset`. Names are looked up like those of headers, also with `-I`.
   - Still missing: `%b` and `0b` in `scanf` and `strtol`, `<uchar.h>`, `<fenv.h>`, `<tgmath.h>`, `strfrom` functions' checks of their format, and in `<math.h>`
     the functions on multiples of pi, `fromfp`, `nextup`, `llogb`, `pown`, `rootn` and similar.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.

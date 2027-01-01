@@ -72,6 +72,8 @@ EXPR   uint   ex_tok
 TOK    uint   csym qual
 # Initialisers: where the value of a whole expression goes
 TOK    uint   ini_ty ini_off ini_own ini_bits
+# Commas of initialiser lists before each token
+TOK    uint   elem
 # Sizes and constants that depend on each other
 REC    uint   rec_tok
 REC    uchar  rec_done

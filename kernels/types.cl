@@ -64,10 +64,33 @@ PASS(init_place, S_TOK) {
         p = c->match[i] + 1;
         owner = SYM_STR | i;
     } else return;
+    if (is_flat(c, p, ty)) return; // flat_place does it
     Work w = {NONE, NONE, 0};
     Walk q;
     walk_begin(c, &q, ty, p);
     walk(c, &w, &q, ty, owner, true);
+}
+
+// The same for flat lists. Every element is found by the ',' or '}' after it.
+PASS(flat_place, S_TOK) {
+    uint k = c->kind[i], open = k == ',' ? c->enc[i] : k == '}' ? c->match[i] : NONE, ty, owner;
+    if (open == NONE || !open || c->kind[open] != '{' || c->bk[open] != B_INIT || c->aux[open] || (k == ',' && c->role[i] != N_SEP)) return;
+    if (c->kind[open - 1] == '=' && c->role[open - 1] == N_SEP && c->eroot[open - 1] != NONE) {
+        owner = c->eroot[open - 1];
+        if (c->dcl_kind[owner] != D_VAR) return;
+        ty = c->dcl_type[owner];
+    } else if (c->kind[open - 1] == ')' && c->role[c->match[open - 1]] == N_LITERAL) {
+        owner = SYM_STR | c->match[open - 1];
+        ty = c->dcl_type[literal_dcl(c, c->match[open - 1])];
+    } else return;
+    if (!is_flat(c, open, ty) || size_of(c, ty) == UNKNOWN || (k == '}' && c->kind[i - 1] == ',')) return;
+    uint root = c->eroot[i], at = c->elem[i] - c->elem[open], sub = c->ty_child[ty - TY_REC];
+    if (root == NONE) { fail(c, i, E_EXPR); return; }
+    if (at >= c->ty_n[ty - TY_REC]) { fail(c, c->lo[root], E_EXCESS); return; }
+    c->ini_ty[root] = sub;
+    c->ini_off[root] = at * size_of(c, sub);
+    c->ini_own[root] = owner;
+    c->ini_bits[root] = 0;
 }
 
 // Static objects need values known now.

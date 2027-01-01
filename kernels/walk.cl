@@ -274,6 +274,26 @@ static uint evaluate(constant Ctx *c, uint unit, const Short *s, uint x, uint fi
                     if (!x || c->lkind[token_at(c, s, x)] != '(') return E_CONDITION;
                     x = after(c, s, x);
                     if (!x) return E_CONDITION;
+                    if (magic == MAGIC_HAS_EMBED) {
+                        uint size = 0, depth = 0, last = NONE, end = x;
+                        for (; end; end = after(c, s, end)) {
+                            uint y = token_at(c, s, end), q = c->lkind[y];
+                            if (q == ')' && depth-- == 0) break;
+                            depth += q == '(';
+                            size += 1 + c->llen[y];
+                        }
+                        if (!end || end == x) return E_CONDITION;
+                        Made m = {reserve(c, S_SRC, size), 0, size};
+                        if (!fits_table(c, S_SRC, m.at, size)) m.cap = 0; // `pools` notices
+                        for (; x != end; x = after(c, s, x)) { uint y = token_at(c, s, x); spell(c, &m, y, last); last = y; }
+                        x = after(c, s, x);
+                        uint k = find_include(c, file, ASK_HAS_EMBED, m.at, m.n);
+                        if (k == NONE) ask_for(c, file, ASK_HAS_EMBED, m.at, m.n);
+                        else a.v = c->inc_to[k]; // the host gives the value itself
+                        v[nv++] = a;
+                        operand = false;
+                        continue;
+                    }
                     uint first = token_at(c, s, x), last = first, style = c->lkind[first], n = 1;
                     x = after(c, s, x);
                     bool name = magic == MAGIC_HAS_ATTRIBUTE;
@@ -515,8 +535,11 @@ PASS(walk, S_TU) {
         if (eval) { // conditions and included names share one expander, as it is long code
             uint body = c->dir_body[d], first = body < end ? c->lkind[body] : 0, pos = 0, len = 0, style = 0, err = 0, etok = tok + 1;
             bool yes = false;
-            if (kind == PD_INCLUDE && first == T_STR) { style = '"'; pos = c->lpos[body] + 1; len = c->llen[body] - 2; }
-            else if (kind == PD_INCLUDE && first == '<') {
+            bool embed = kind == PD_INCLUDE && c->dir_flags[d] & IF_EMBED, plain = embed && (first == T_STR || first == '<');
+            for (uint b = body; b < end && plain; b++) plain = c->lval[b] == NONE || macro_of(c, i, c->lval[b], ANY_TIME) == NONE;
+            if (plain) { style = ASK_EMBED; pos = c->lpos[body]; len = c->lpos[end - 1] + c->llen[end - 1] - pos; }
+            else if (kind == PD_INCLUDE && !embed && first == T_STR) { style = '"'; pos = c->lpos[body] + 1; len = c->llen[body] - 2; }
+            else if (kind == PD_INCLUDE && !embed && first == '<') {
                 style = '<';
                 pos = c->lpos[body] + 1;
                 while (len < 1024 && c->src[pos + len] != '>' && c->src[pos + len] != '\n') len++;
@@ -540,7 +563,17 @@ PASS(walk, S_TU) {
                 else {
                     uint t = e.out.head ? c->pool[e.out.head] & REF : 0;
                     err = E_INCLUDE_NAME;
-                    if (t && c->lkind[t] == T_STR) { err = 0; style = '"'; pos = c->lpos[t] + 1; len = c->llen[t] - 2; }
+                    if (t && embed && (c->lkind[t] == T_STR || c->lkind[t] == '<')) {
+                        uint size = 0, last = NONE;
+                        for (uint x = e.out.head; x; x = c->pool[x + 1]) size += 1 + c->llen[c->pool[x] & REF];
+                        Made m = make_text(c, &e, size);
+                        for (uint x = e.out.head; x; x = c->pool[x + 1]) { spell(c, &m, c->pool[x] & REF, last); last = c->pool[x] & REF; }
+                        err = 0;
+                        style = ASK_EMBED;
+                        pos = m.at;
+                        len = m.n;
+                    } else if (embed) {}
+                    else if (t && c->lkind[t] == T_STR) { err = 0; style = '"'; pos = c->lpos[t] + 1; len = c->llen[t] - 2; }
                     else if (t && c->lkind[t] == '<') { // the name is what the tokens spell
                         uint size = 0;
                         for (uint x = e.out.head; x; x = c->pool[x + 1]) size += 1 + c->llen[c->pool[x] & REF];

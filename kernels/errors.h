@@ -38,7 +38,7 @@
     X(E_DIRECTIVE, "unknown directive '%'") \
     X(E_MACRO_NAME, "expected a macro name at '%'") \
     X(E_ELSE, "'%' comes after #else") \
-    X(E_INCLUDE, "cannot find the header '%'") \
+    X(E_INCLUDE, "cannot find the file '%'") \
     X(E_INCLUDE_NAME, "expected a file name before '%'") \
     X(E_INCLUDE_DEPTH, "headers are nested too deeply at '%'") \
     X(E_ENDIF, "'%' has no matching #endif") \
