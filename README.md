@@ -33,10 +33,10 @@ The result is a 2,560-byte executable. No assembler or linker is involved.
 
 [examples/cube.c](examples/cube.c) is a longer one: a spinning 3D cube drawn with text, which Clang compiles too.
 
-[examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows and reflections. Built with arccc and with Clang, it writes
+[examples/spheres.c](examples/spheres.c) is a ray tracer with soft shadows, reflections and refraction. Built with arccc and with Clang, it writes
 exactly the same image:
 
-![A pyramid of spheres, from matt at the bottom to a mirror at the top](docs/spheres.png)
+![A pyramid of spheres, from matt at the bottom to a mirror at the top, and clearer towards the right](docs/spheres.png)
 
 ## Status
 

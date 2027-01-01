@@ -5,12 +5,13 @@
 
    spheres [-t] [WIDTH] [SAMPLES] [FILE.bmp]
      -t        draws in the terminal with 24-bit colour instead of writing a file
-     WIDTH     in pixels, 800 by default (100 with -t); the height is 3/4 of that
-     SAMPLES   squared is the number of rays per pixel; 3 by default
+     WIDTH     in pixels, 1920 by default (100 with -t); the height is 9/16 of that
+     SAMPLES   squared is the number of rays per pixel; 2 by default
 
    Red grows along x, blue along y, and green along z, which points up. So do reflection and
-   highlights: the bottom layer is matt and the top sphere a mirror. Each sphere is solved from
-   its equation, so there are no polygons. The program avoids library functions whose last
+   highlights: the bottom layer is matt and the top sphere a mirror. Transparency grows along y,
+   and light bends as it passes through, with the refractive index below. Each sphere is solved
+   from its equation, so there are no polygons. The program avoids library functions whose last
    digit varies, so every correct compiler gives the same image. */
 #include <math.h>
 #include <stdio.h>
@@ -20,19 +21,21 @@
 
 #define LAYERS 4
 #define SPHERES (LAYERS * (LAYERS + 1) * (2 * LAYERS + 1) / 6)
-#define BOUNCES 8
-#define SHADOW_RAYS 12   /* for each light and ray that hits something */
+#define INDEX 1.667       /* of refraction */
+#define BOUNCES 10
+#define FAINT 0.01       /* light that adds less than this is not followed */
+#define SHADOW_RAYS 12   /* for each light, where its shadow is soft */
 #define FAR_AWAY 1e30
 #define TINY 1e-6
 
 typedef struct { double x, y, z; } Vec;
-typedef struct { Vec centre, colour; double reflect, shine; int gloss; } Sphere;
+typedef struct { Vec centre, colour, tint, through; double reflect, clear, shine; int gloss; } Sphere; /* through: the light it lets past */
 typedef struct { Vec at, aim, colour, across, up; double size, inner, outer; } Light; /* inner, outer: cosines of the cone */
 
 static Sphere spheres[SPHERES];
 static Light lights[2] = {
-    {{ 9.0, -7.0, 12.0}, {0, 0, 1.5}, {250, 186, 124}, {0, 0, 0}, {0, 0, 0}, 1.1, 0.940, 0.850}, /* orange */
-    {{-10.0, -6.0, 10.0}, {0, 0, 1.5}, {112, 196, 214}, {0, 0, 0}, {0, 0, 0}, 1.1, 0.940, 0.850}, /* cyan */
+    {{ 1.5, -12.0, 12.0}, {0, 0, 1.5}, {250, 186, 124}, {0, 0, 0}, {0, 0, 0}, 1.1, 0.940, 0.850}, /* orange */
+    {{12.5,  4.0, 10.0}, {0, 0, 1.5}, {140, 245, 268}, {0, 0, 0}, {0, 0, 0}, 1.1, 0.940, 0.850}, /* cyan */
 };
 static Vec disc[SHADOW_RAYS]; /* points spread evenly over a disc of radius 1, in x and y */
 static Vec middle;            /* a ball around all spheres, to skip most of the work */
@@ -71,6 +74,9 @@ static void build(void) {
         s->centre = vec(2 * i - (LAYERS - 1 - layer), 2 * j - (LAYERS - 1 - layer), 1 + layer * rise);
         s->colour = vec(0.04 + 0.92 * (s->centre.x + half) / (2 * half), 0.04 + 0.92 * high, 0.04 + 0.92 * (s->centre.y + half) / (2 * half));
         s->reflect = high;
+        s->clear = 0.96 * (s->centre.y + half) / (2 * half);
+        s->tint = add(scale(s->colour, 0.3), vec(0.7, 0.7, 0.7)); /* at each crossing of the surface */
+        s->through = scale(times(s->tint, s->tint), (1 - s->reflect) * s->clear * 0.9);
         s->shine = high * 1.4;
         s->gloss = 8 << 2 * layer;
     }
@@ -116,18 +122,22 @@ static int hit(Vec from, Vec dir, double *t) {
     return found;
 }
 
-static int blocked(Vec from, Vec dir, double most) {
+/* How much of a light gets past the spheres. Clear ones tint it, but do not focus it. */
+static Vec passes(Vec from, Vec dir, double most) {
+    Vec light = vec(1, 1, 1);
     int i;
-    if (!near_pyramid(from, dir)) return 0;
+    if (!near_pyramid(from, dir)) return light;
     for (i = 0; i < SPHERES; i++) {
         Vec d = sub(spheres[i].centre, from);
         double along = dot(d, dir), under = along * along - dot(d, d) + 1;
         if (along > 0 && under > 0) {
             double near = along - sqrt(under);
-            if (near > TINY && near < most) return 1;
+            if (near <= TINY || near >= most) continue;
+            light = times(light, spheres[i].through);
+            if (light.x + light.y + light.z < FAINT) return vec(0, 0, 0);
         }
     }
-    return 0;
+    return light;
 }
 
 /* The light that reaches point p, whose normal is n, as diffuse light and as highlights. */
@@ -137,7 +147,8 @@ static void shade(Vec p, Vec n, Vec dir, int gloss, Vec *diffuse, Vec *highlight
     for (i = 0; i < 2; i++) {
         const Light *l = &lights[i];
         Vec to = sub(l->at, p), way = unit(to), half;
-        double cone = -dot(way, l->aim), facing = dot(n, way), open = 0, x, y, r, strength;
+        double cone = -dot(way, l->aim), facing = dot(n, way), x, y, r, strength;
+        Vec open = vec(0, 0, 0), first = open;
         if (cone <= l->outer || facing <= 0) continue;
         cone = cone >= l->inner ? 1 : (cone - l->outer) / (l->inner - l->outer);
         cone = cone * cone * (3 - 2 * cone); /* a soft edge */
@@ -146,51 +157,88 @@ static void shade(Vec p, Vec n, Vec dir, int gloss, Vec *diffuse, Vec *highlight
         r = l->size / sqrt(r);
         x *= r; y *= r;
         for (j = 0; j < SHADOW_RAYS; j++) {
-            double a = disc[j].x * x - disc[j].y * y, b = disc[j].x * y + disc[j].y * x, far;
+            const Vec *at = &disc[j * 5 % SHADOW_RAYS]; /* so that the first few are spread out too */
+            double a = at->x * x - at->y * y, b = at->x * y + at->y * x, far;
             Vec ray = add(to, add(scale(l->across, a), scale(l->up, b)));
             far = sqrt(dot(ray, ray));
-            if (!blocked(p, scale(ray, 1 / far), far)) open += 1.0 / SHADOW_RAYS;
+            ray = passes(p, scale(ray, 1 / far), far);
+            open = add(open, ray);
+            if (!j) first = ray;
+            else if (ray.x != first.x || ray.y != first.y) first.x = -1;
+            if (j == 3 && first.x >= 0) { open = scale(first, SHADOW_RAYS); break; } /* all agree: no edge here */
         }
-        strength = open * cone / dot(to, to);
-        *diffuse = add(*diffuse, scale(l->colour, strength * facing));
+        open = times(open, l->colour);
+        strength = cone / dot(to, to) / SHADOW_RAYS;
+        *diffuse = add(*diffuse, scale(open, strength * facing));
         half = unit(sub(way, dir));
         r = dot(n, half);
-        if (r > 0) *highlight = add(*highlight, scale(l->colour, strength * power(r, gloss)));
+        if (r > 0) *highlight = add(*highlight, scale(open, strength * power(r, gloss)));
     }
 }
 
-static Vec trace(Vec from, Vec dir) {
-    Vec total = vec(0, 0, 0), weight = vec(1, 1, 1), diffuse, highlight, p, n;
-    int bounce;
-    for (bounce = 0; bounce <= BOUNCES; bounce++) {
-        double t = FAR_AWAY;
-        int i;
-        if (dir.z < 0) t = -from.z / dir.z; /* the floor is z = 0 */
-        i = hit(from, dir, &t);
-        if (i < 0 && dir.z >= 0) { /* a dim sky, a little lighter near the horizon */
-            double low = 1 - dir.z;
-            return add(total, times(weight, add(vec(0.010, 0.013, 0.022), scale(vec(0.050, 0.056, 0.070), low * low * low))));
-        }
-        p = add(from, scale(dir, t));
-        if (i < 0) {
-            double fade = 1 / (1 + dot(p, p) * 0.0025);
-            Vec sky = scale(vec(0.060, 0.069, 0.092), 1 - fade); /* the far floor blends into the sky */
-            p.z = 0;
-            shade(p, vec(0, 0, 1), dir, 1, &diffuse, &highlight);
-            return add(total, times(weight, add(scale(add(diffuse, vec(0.035, 0.037, 0.042)), 0.5 * fade), sky)));
-        }
-        n = sub(p, spheres[i].centre);
-        n = unit(n);
-        p = add(spheres[i].centre, n);
-        shade(p, n, dir, spheres[i].gloss, &diffuse, &highlight);
-        diffuse = times(add(diffuse, scale(vec(0.040, 0.043, 0.050), 1 + 0.5 * n.z)), spheres[i].colour);
-        total = add(total, times(weight, add(scale(diffuse, 1 - spheres[i].reflect), scale(highlight, spheres[i].shine))));
-        weight = scale(weight, spheres[i].reflect);
-        if (weight.x < 0.004) break;
-        from = p;
-        dir = sub(dir, scale(n, 2 * dot(n, dir)));
+static double most(Vec a) { double m = a.x > a.y ? a.x : a.y; return m > a.z ? m : a.z; }
+
+/* Splits light arriving along dir at a surface with normal n into a reflected and a refracted part.
+   eta is the refractive index of this side divided by that of the other. Returns the part that is
+   reflected, by Fresnel's equations, and sets *bent to the direction of the rest. */
+static double split(Vec dir, Vec n, double eta, Vec *bent) {
+    double in = -dot(dir, n), k = 1 - eta * eta * (1 - in * in), out, s, p;
+    *bent = dir;
+    if (k <= 0) return 1; /* total reflection */
+    out = sqrt(k);
+    *bent = unit(add(scale(dir, eta), scale(n, eta * in - out)));
+    s = (eta * in - out) / (eta * in + out);
+    p = (eta * out - in) / (eta * out + in);
+    return (s * s + p * p) / 2;
+}
+
+/* The light that comes along a ray from outside the spheres or, with inside >= 0, from within
+   that one. weight is how much of it will reach the eye. */
+static Vec trace(Vec from, Vec dir, int inside, Vec weight, int bounce) {
+    Vec total = vec(0, 0, 0), diffuse, highlight, p, n, bent, mirrored, part;
+    double t = FAR_AWAY, glass, reflected;
+    const Sphere *s;
+    int i;
+    if (bounce > BOUNCES || most(weight) < FAINT) return total;
+    if (inside >= 0) { /* straight to the other side */
+        s = &spheres[inside];
+        t = 2 * dot(sub(s->centre, from), dir);
+        n = unit(sub(s->centre, add(from, scale(dir, t)))); /* points inwards */
+        p = sub(s->centre, n);
+        glass = split(dir, n, INDEX, &bent);
+        part = scale(s->tint, 1 - glass);
+        total = times(part, trace(p, bent, -1, times(weight, part), bounce + 1));
+        mirrored = sub(dir, scale(n, 2 * dot(n, dir)));
+        return add(total, scale(trace(p, mirrored, inside, scale(weight, glass), bounce + 1), glass));
     }
-    return total;
+    if (dir.z < 0) t = -from.z / dir.z; /* the floor is z = 0 */
+    i = hit(from, dir, &t);
+    if (i < 0 && dir.z >= 0) { /* a dim sky, a little lighter near the horizon */
+        double low = 1 - dir.z;
+        return add(vec(0.010, 0.013, 0.022), scale(vec(0.050, 0.056, 0.070), low * low * low));
+    }
+    p = add(from, scale(dir, t));
+    if (i < 0) {
+        double fade = 1 / (1 + dot(p, p) * 0.0025);
+        Vec sky = scale(vec(0.060, 0.069, 0.092), 1 - fade); /* the far floor blends into the sky */
+        p.z = 0;
+        shade(p, vec(0, 0, 1), dir, 1, &diffuse, &highlight);
+        return add(scale(add(diffuse, vec(0.035, 0.037, 0.042)), 0.5 * fade), sky);
+    }
+    s = &spheres[i];
+    n = unit(sub(p, s->centre));
+    p = add(s->centre, n);
+    shade(p, n, dir, s->gloss, &diffuse, &highlight);
+    diffuse = times(add(diffuse, scale(vec(0.040, 0.043, 0.050), 1 + 0.5 * n.z)), s->colour);
+    total = add(scale(diffuse, (1 - s->reflect) * (1 - s->clear)), scale(highlight, s->shine));
+    /* What is not reflected like a mirror is matt or clear, and clear surfaces reflect a little too. */
+    glass = (1 - s->reflect) * s->clear;
+    reflected = split(dir, n, 1 / INDEX, &bent);
+    part = scale(s->tint, glass * (1 - reflected));
+    reflected = s->reflect + glass * reflected;
+    total = add(total, times(part, trace(p, bent, i, times(weight, part), bounce + 1)));
+    mirrored = sub(dir, scale(n, 2 * dot(n, dir)));
+    return add(total, scale(trace(p, mirrored, -1, scale(weight, reflected), bounce + 1), reflected));
 }
 
 static int level(double v) { /* keeps bright light from clipping, and corrects for the screen */
@@ -239,9 +287,9 @@ static void show(const unsigned char *p, int width, int height) {
 }
 
 int main(int argc, char **argv) {
-    const Vec eye = vec(7.5, -13.5, 7.2), target = vec(0, 0, 2.15);
+    const Vec eye = vec(13.2, -8.2, 6.6), target = vec(0, 0, 2.35);
     const char *name = "spheres.bmp";
-    int text = 0, width = 0, samples = 3, height, x, y, i, j, k, numbers = 0, bad = 0;
+    int text = 0, width = 0, samples = 2, height, x, y, i, j, k, numbers = 0, bad = 0;
     unsigned char *pixels;
     Vec ahead, right, up;
     clock_t start = clock();
@@ -250,9 +298,9 @@ int main(int argc, char **argv) {
         else if (argv[i][0] >= '0' && argv[i][0] <= '9' && numbers < 2) { if (numbers++) samples = atoi(argv[i]); else width = atoi(argv[i]); }
         else name = argv[i];
     }
-    if (!width) width = text ? 100 : 800;
+    if (!width) width = text ? 100 : 1920;
     if (width < 8 || width > 8000 || samples < 1 || samples > 32) { fprintf(stderr, "usage: spheres [-t] [WIDTH] [SAMPLES] [FILE.bmp]\n"); return 2; }
-    height = width * 3 / 4;
+    height = width * 9 / 16;
     pixels = malloc((size_t)width * height * 3);
     if (!pixels) { fprintf(stderr, "out of memory\n"); return 1; }
     build();
@@ -265,7 +313,7 @@ int main(int argc, char **argv) {
             unsigned char *p = pixels + 3 * ((size_t)y * width + x);
             for (j = 0; j < samples; j++) for (k = 0; k < samples; k++) {
                 double u = (x + (k + chance()) / samples - width / 2.0) / width, v = (height / 2.0 - y - (j + chance()) / samples) / width;
-                sum = add(sum, trace(eye, unit(add(ahead, scale(add(scale(right, u), scale(up, v)), 0.84)))));
+                sum = add(sum, trace(eye, unit(add(ahead, scale(add(scale(right, u), scale(up, v)), 1.06))), -1, vec(1, 1, 1), 0));
             }
             sum = scale(sum, 1.0 / (samples * samples));
             p[0] = (unsigned char)level(sum.z);
