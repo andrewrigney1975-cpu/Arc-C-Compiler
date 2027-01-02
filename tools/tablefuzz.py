@@ -79,10 +79,13 @@ class Table:
         if t[0] in ("scalar", "bits"):
             kind = t[1] if t[0] == "scalar" else "int"
             if kind == "const char *": return f'printf("%s ", {at} ? {at} : "-");'
-            return f'printf("{"%.2f" if kind == "double" else "%lld"} ", {"" if kind == "double" else "(long long)"}{at});'
+            return f"real({at});" if kind == "double" else f'printf("%lld ", (long long){at});'
         if t[0] == "text": return f'for (int i{d} = 0; i{d} < {t[1]}; i{d}++) printf("%d,", {at}[i{d}]);'
         if t[0] == "array": return f"for (int i{d} = 0; i{d} < {t[1]}; i{d}++) {{ {self.show(t[2], f'{at}[i{d}]', d + 1)} }}"
         return " ".join(self.show(f, f"{at}.m{i}", d) for i, f in enumerate(t[2][:1] if t[0] == "union" else t[2])) # unions: what the first member sees
+
+# Unions may show any bits as a double. The C libraries print different digits after the 17th, so big numbers are shown as their bits.
+REAL = 'static void real(double d) { union { double d; unsigned long long u; } b; b.d = d; if (d > -1e9 && d < 1e9) printf("%.2f ", d); else printf("%016llx ", b.u); }'
 
 def program(seed):
     r = random.Random(seed); t = Table(r); t.mixed = 1; body, tables = [], []
@@ -96,7 +99,7 @@ def program(seed):
         if wrap: body.append(f'for (int k = 0; k < 2; k++) {{ printf("%d %d: ", w{k}[k].before, w{k}[k].after); {t.show(("array", n, e), f"w{k}[k].t")} puts(""); }}')
         else: body.append(f'printf("%d: ", (int)sizeof t{k}); for (int i = 0; i < (int)(sizeof t{k} / sizeof *t{k}); i++) {{ {t.show(e, f"t{k}[i]")} }} puts("");')
     names = "enum { " + ", ".join(f"N{i}" for i in range(100)) + " };"
-    return "#include <stdio.h>\n" + names + "\n" + "\n".join(t.decls + tables) + "\nint main(void) {\n    " + "\n    ".join(body) + "\n    return 0;\n}\n"
+    return "#include <stdio.h>\n" + REAL + "\n" + names + "\n" + "\n".join(t.decls + tables) + "\nint main(void) {\n    " + "\n    ".join(body) + "\n    return 0;\n}\n"
 
 if __name__ == "__main__":
     folder, count, first = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1

@@ -74,15 +74,22 @@ fn memory_lock() -> MutexGuard<'static, ()> { MEMORY.lock().unwrap_or_else(|e| e
 pub struct Gpu(Rc<Device>);
 
 /// Device memory holding `len` u32 elements, with room for `room`. Its contents are random at first.
+/// One with no room is a part of another.
 pub struct Buffer { ptr: Handle, len: usize, room: usize, dev: Rc<Device> }
 
 impl Buffer {
     pub fn len(&self) -> usize { self.len }
     pub fn address(&self) -> u64 { self.ptr as u64 }
     pub fn is_empty(&self) -> bool { self.len == 0 }
+    /// The same memory from element `from` on, which must not be used after `self` is dropped.
+    pub fn part(&self, from: usize, len: usize) -> Buffer {
+        assert!(from + len <= self.len);
+        Buffer { ptr: unsafe { self.ptr.cast::<u32>().add(from).cast() }, len, room: 0, dev: self.dev.clone() }
+    }
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if self.room == 0 { return; }
         if self.room <= MOST_SPARE { self.dev.spare.borrow_mut().entry(self.room).or_default().push(self.ptr); return; }
         let _lock = memory_lock();
         unsafe { zeMemFree(self.dev.ctx, self.ptr); }

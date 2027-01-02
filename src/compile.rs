@@ -337,7 +337,7 @@ impl Input {
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
             (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64), (REF, tokens / 16 + 64), (SITE, tokens / 16 + 64),
-            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens + 32768), (ITEM, tokens + tokens / 2 + 32768), (CAND, tokens / 2 + 4096),
+            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens + 32768), (ITEM, tokens + tokens / 2 + 32768), (CAND, tokens / 2 + 4096), (JROW, tokens / 2 + 4096),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -365,7 +365,7 @@ impl Input {
             ("inc_first", &self.inc_first), ("inc_count", &self.inc_count), ("inc_kind", &self.inc[0]), ("inc_name", &self.inc[1]), ("inc_len", &self.inc[2]), ("inc_to", &self.inc[3])] {
             p.add(name, gpu.upload(words)?);
         }
-        p.allocate(TABLES)?;
+        p.allocate(TABLES, &DEAD, &[ITEM, IVAR, CAND, INST, JROW])?;
         p.one("link_init", &format!("link {}", self.std.code()))?;
         Ok(p)
     }
@@ -677,6 +677,10 @@ fn resolve_types(p: &mut Pipe) -> Result<()> {
     checkpoint(p, false)
 }
 
+/// Tables that no kernel in gen.cl, image.cl or diag.cl reads, apart from `diag_place` for macros. Code generation takes their memory: 64 MiB of source needs nearly all that the GPU has,
+/// and with more in use Windows moves some of it to the computer's own memory, which makes passes many times slower.
+const DEAD: [&str; 21] = ["pool", "name_tok", "ext_def", "ext_tent", "num_val", "l0", "l1", "l2", "lval", "as_tok", "a0", "a1", "a2", "a3", "val", "depth", "tern", "qual", "elem", "br_tok", "br_key"];
+
 /// Rounds allowed for sizes that depend on other sizes. Must match kernels/sizes.cl.
 /// C23 has more, as each `auto` may need the one before it.
 const ROUNDS: u32 = 24;
@@ -776,6 +780,9 @@ fn inline(p: &mut Pipe) -> Result<()> {
     p.pass(CAND, "cand_done", 0)
 }
 
+/// Times that jumps are made shorter. Each may bring more of them within reach.
+const JUMP_ROUNDS: u32 = 2;
+
 fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "live_clear", 0)?;
     p.pass(TOK, "ref_flag", 0)?;
@@ -824,8 +831,17 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(TOK, "frame_needs", 0)?;
     checkpoint(p, true)?;
     inline(p)?;
+    p.pass(ITEM, "loop_moves", 0)?;
+    p.scan(ITEM, TMP, "it_tmp", "it_at")?;
+    p.pass(ITEM, "item_places", 0)?;
     p.pass(ITEM, "gen_code", 0)?;
     p.scan(ITEM, CODE, "it_len", "off")?;
+    p.compact(ITEM, JROW, "it_tmp", "it_flag", "jr_row")?;
+    for _ in 0..JUMP_ROUNDS {
+        p.pass(JROW, "gen_code", 2)?;
+        p.pass(JROW, "gen_code", 3)?;
+        p.scan(ITEM, CODE, "it_len", "off")?;
+    }
     p.one("image_layout", "ctx 0")?;
     p.pass(OUT, "image_clear", 0)?;
     p.recheck();

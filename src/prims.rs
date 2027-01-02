@@ -34,8 +34,11 @@ impl Scan {
 pub struct Compact { scan: Scan, index: Buffer, sizes: Buffer }
 
 impl Compact {
-    pub fn new(gpu: &Gpu, cap: usize) -> Result<Self> {
-        Ok(Compact { scan: Scan::new(gpu, cap)?, index: gpu.alloc(cap)?, sizes: gpu.alloc(3)? })
+    pub fn new(gpu: &Gpu, cap: usize) -> Result<Self> { Self::within(gpu, cap, gpu.alloc(cap)?) }
+
+    /// `index` is scratch for `cap` items. Others may use it before and after.
+    pub fn within(gpu: &Gpu, cap: usize, index: Buffer) -> Result<Self> {
+        Ok(Compact { scan: Scan::new(gpu, cap)?, index, sizes: gpu.alloc(3)? })
     }
 
     /// Writes the kept count to `out_slot`; stops the pipeline if it exceeds that slot's capacity.
@@ -52,9 +55,12 @@ impl Compact {
 pub struct Sort { scan: Scan, hist: Buffer, keys: Buffer, vals: Buffer, sizes: Buffer, hist_slot: u32 }
 
 impl Sort {
-    pub fn new(gpu: &Gpu, cap: usize, hist_slot: u32) -> Result<Self> {
+    pub fn new(gpu: &Gpu, cap: usize, hist_slot: u32) -> Result<Self> { Self::within(gpu, cap, hist_slot, gpu.alloc(cap)?, gpu.alloc(cap)?) }
+
+    /// `keys` and `vals` are scratch for `cap` items each. Others may use them before and after.
+    pub fn within(gpu: &Gpu, cap: usize, hist_slot: u32, keys: Buffer, vals: Buffer) -> Result<Self> {
         let hist = Self::hist_len(cap);
-        Ok(Sort { scan: Scan::new(gpu, hist)?, hist: gpu.alloc(hist)?, keys: gpu.alloc(cap)?, vals: gpu.alloc(cap)?, sizes: gpu.alloc(3)?, hist_slot })
+        Ok(Sort { scan: Scan::new(gpu, hist)?, hist: gpu.alloc(hist)?, keys, vals, sizes: gpu.alloc(3)?, hist_slot })
     }
 
     /// Capacity that `hist_slot` must be given for `cap` items.

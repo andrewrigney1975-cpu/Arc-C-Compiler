@@ -15,7 +15,7 @@ TYPES = ["char", "unsigned char", "short", "unsigned short", "int", "unsigned", 
 
 class Gen:
     def __init__(s, seed):
-        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.in_main = False; s.structs = []; s.fields = []; s.reals = []; s.real_funcs = []
+        s.r = random.Random(seed); s.funcs = []; s.n = 0; s.arrays = []; s.scalars = []; s.types = {}; s.shared = 0; s.in_main = False; s.structs = []; s.fields = []; s.reals = []; s.real_funcs = []; s.small = []
     def const(s):
         v = s.r.choice([s.r.randint(0, 9), s.r.randint(0, 300), s.r.getrandbits(31), s.r.getrandbits(63)])
         return s.r.choice([str(v), hex(v)]) + s.r.choice(["", "u", "ull"])
@@ -24,6 +24,7 @@ class Gen:
     def element(s, d, vs, write=False):
         """An lvalue inside some array, reached in one of several ways."""
         own = s.arrays[s.shared:] if write else s.arrays
+        if s.small and s.r.random() < .5: return f"{s.r.choice(own)}[{s.r.choice(s.small)}]" # the variable of a loop
         a, i = s.r.choice(own), f"(({s.expr(d - 1, vs)}) & 7)"
         return s.r.choice([f"{a}[{i}]", f"{a}[{i}]", f"*({a} + {i})", f"{i}[{a}]", f"(&{a}[7])[-(int){i}]", f"*&{a}[{i}]"])
     # Structs: each is (tag, members), a member is (path, type) for a scalar.
@@ -92,6 +93,10 @@ class Gen:
         u = lambda: f"((unsigned long long)({e()}))" if r.random() < .5 else f"((unsigned)({e()}))"
         k = r.randrange(14)
         if k < 4: return f"({u()} {r.choice('+-*')} {u()})"
+        if k == 4 and r.random() < .5: # by a constant, which takes no division
+            t, n = r.choice([("int", 31), ("unsigned", 32), ("long long", 63), ("unsigned long long", 64)])
+            v = r.choice([r.randint(2, 20), 1 << r.randint(1, n - 1), max(2, r.getrandbits(r.randint(2, n))), (1 << r.randint(2, n)) - 1])
+            return f"(({t})({e()}) {r.choice('/%')} {'-' if n & 1 and r.random() < .4 else ''}{v}{'' if n == 31 else 'u' if n == 32 else 'll' if n == 63 else 'ull'})"
         if k == 4: return f"{u()} {r.choice('/%')} ({u()} | 1)"
         if k == 5: return f"({e()} {r.choice('&|^')} {e()})"
         if k == 6: return f"({u()} {r.choice(['<<', '>>'])} ({e()} & 31))"
@@ -137,12 +142,16 @@ class Gen:
             elif k == 5 and d: out.append(f"if ({s.expr(2, vs)}) {s.block(d-1, vs, wr, loops)}" + (f" else {s.block(d-1, vs, wr, loops)}" if r.random() < .5 else ""))
             elif k == 6 and d:
                 s.n += 1; i = f"i{s.n}"
-                out.append(f"for (int {i} = 0; {i} < {r.randint(1, 5)}; {i}++) {s.block(d-1, vs + [i], wr, True)}")
+                s.small.append(i); body = s.block(d-1, vs + [i], wr, True); s.small.pop()
+                out.append(f"for (int {i} = 0; {i} < {r.randint(1, 5)}; {i}++) {body}")
             elif k == 7 and d:
                 s.n += 1; i = f"i{s.n}"
                 out.append(f"{{ int {i} = {r.randint(1, 5)}; {r.choice([f'while ({i}-- > 0) @', f'do @ while (--{i} > 0);'])} }}".replace("@", s.block(d-1, vs + [i], wr, True)))
             elif k == 8 and loops and r.random() < .4: out.append(f"if ({s.expr(1, vs)}) {r.choice(['break', 'continue'])};")
         return "{ " + "\n".join(out) + " }"
+    def ending(s, leave):
+        """The last statement of a function, which may be at the end of loops too."""
+        return s.r.choice(["@", "@", "@", "for (;;) @", "while (acc | 1) @", "for (; acc | 1; acc++) @", "do @ while (1);", "if (acc & 1) @ else while (1) for (;;) @", "while (1) { if (acc & 1) @ acc++; }"]).replace("@", leave)
     def program(s):
         text = "int printf(const char *, ...);\n"
         for _ in range(s.r.randint(0, 3)):
@@ -177,7 +186,7 @@ class Gen:
             n = s.r.randint(0, 6); ps = [f"p{j}" for j in range(n)]
             sig = ", ".join(f"{s.r.choice(TYPES)} {p}" for p in ps) or "void"
             ret = s.r.choice(TYPES)
-            text += f"{ret} f{i}({sig}) {{ unsigned long long acc = {s.const()};\n{s.block(2, ps + ['acc'] + s.scalars, ps + ['acc'], False)}\nreturn acc ^ ({s.expr(3, ps + ['acc'] + s.scalars)}); }}\n"
+            text += f"{ret} f{i}({sig}) {{ unsigned long long acc = {s.const()};\n{s.block(2, ps + ['acc'] + s.scalars, ps + ['acc'], False)}\n{s.ending(f"return acc ^ ({s.expr(3, ps + ['acc'] + s.scalars)});")} }}\n"
             s.funcs.append((f"f{i}", n))
             if s.r.random() < .5: # the same function and a twin, called through pointers
                 text += f"{ret} twin{i}({sig}) {{ return {s.expr(2, ps + s.scalars)}; }}\n"

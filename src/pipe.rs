@@ -25,6 +25,8 @@ pub struct Pipe {
     scans: Vec<Scan>,
     compacts: Vec<Compact>,
     sorts: Vec<Sort>,
+    /// Shared by all compacts and sorts, as they run one after another. Only the last is big enough for the newest.
+    scratch: Vec<Buffer>,
 }
 
 fn arg_list<'a>(st: &'a StatusBlock, tables: &'a HashMap<&'static str, Buffer>, list: &str) -> Vec<Arg<'a>> {
@@ -46,7 +48,7 @@ impl Pipe {
         st.reset(gpu, &slots)?;
         Ok(Pipe {
             gpu: gpu.clone(), st, rec: gpu.recorder()?, tables: HashMap::new(), caps: *caps, order: vec![], left: String::new(),
-            sizes: gpu.alloc(3 * MAX_SIZES)?, used: 0, sized: HashMap::new(), scans: vec![], compacts: vec![], sorts: vec![],
+            sizes: gpu.alloc(3 * MAX_SIZES)?, used: 0, sized: HashMap::new(), scans: vec![], compacts: vec![], sorts: vec![], scratch: vec![],
         })
     }
 
@@ -60,13 +62,25 @@ impl Pipe {
     }
     /// Allocates every table in `kernels/tables.txt` that was not added already,
     /// then builds the pointer struct passed to kernels as `ctx`.
-    pub fn allocate(&mut self, list: &'static [(&'static str, u32, usize)]) -> Result<()> {
+    /// Tables of the slots in `late` go into the memory of the tables in `dead` while that lasts, the first slots first: no pass may use
+    /// any of those once one of the late tables is in use.
+    pub fn allocate(&mut self, list: &'static [(&'static str, u32, usize)], dead: &[&str], late: &[u32]) -> Result<()> {
+        let mut room: Vec<(&str, usize)> = dead.iter().map(|&d| (d, 0)).collect(); // how much of each is taken
+        if dump_request().is_some() { room.clear(); } // a dump shows every table
+        let early = list.iter().filter(|t| !late.contains(&t.1));
+        for &(name, slot, width) in early.chain(late.iter().flat_map(|s| list.iter().filter(move |t| t.1 == *s))) {
+            if self.tables.contains_key(name) { continue; }
+            let len = (self.cap(slot) * width).div_ceil(4);
+            let size = len.next_multiple_of(16);
+            let home = room.iter_mut().find(|(d, taken)| late.contains(&slot) && taken + size <= self.tables[d].len());
+            let b = match home {
+                Some((d, taken)) => { *taken += size; self.tables[d].part(*taken - size, len) }
+                None => self.gpu.alloc(len)?,
+            };
+            self.add(name, b);
+        }
         let mut ptrs = vec![self.st.buf.address()];
-        for &(name, slot, width) in list {
-            if !self.tables.contains_key(name) {
-                let b = self.gpu.alloc_bytes(self.cap(slot) * width)?;
-                self.add(name, b);
-            }
+        for &(name, ..) in list {
             ptrs.push(self.tables[name].address());
             self.order.push(name);
         }
@@ -155,9 +169,16 @@ impl Pipe {
         Ok(())
     }
 
+    /// Scratch memory that no later step relies on.
+    fn scratch(&mut self, from: usize, len: usize) -> Result<Buffer> {
+        if self.scratch.last().is_none_or(|b| b.len() < from + len) { self.scratch.push(self.gpu.alloc(from + len)?); }
+        Ok(self.scratch.last().unwrap().part(from, len))
+    }
+
     /// Lists the indices of items whose flag is 1. `iota` must hold 0, 1, 2...
     pub fn compact(&mut self, slot: u32, out_slot: u32, vals: &str, flags: &str, out: &str) -> Result<()> {
-        let c = Compact::new(&self.gpu, self.cap(slot))?;
+        let index = self.scratch(0, self.cap(slot))?;
+        let c = Compact::within(&self.gpu, self.cap(slot), index)?;
         c.record(&mut self.rec, &self.st, slot, out_slot, &self.tables[vals], &self.tables[flags], &self.tables[out])?;
         self.compacts.push(c);
         self.note(format_args!("compact {slot} {out_slot} {vals} {flags} {out}"));
@@ -170,7 +191,9 @@ impl Pipe {
     /// Stable in-place sort by the low `bits` (16 or 32) of `keys`.
     /// `hist_slot` and `total` are scratch; give `hist_slot` `Sort::hist_len` capacity.
     pub fn sort(&mut self, slot: u32, hist_slot: u32, total: u32, keys: &str, vals: &str, bits: u32) -> Result<()> {
-        let s = Sort::new(&self.gpu, self.cap(slot), hist_slot)?;
+        let room = self.cap(slot).next_multiple_of(16);
+        let (vals_room, keys_room) = (self.scratch(room, room)?, self.scratch(0, room)?); // the bigger one first, so both are in one buffer
+        let s = Sort::within(&self.gpu, self.cap(slot), hist_slot, keys_room, vals_room)?;
         s.record(&mut self.rec, &self.st, slot, total, &self.tables[keys], &self.tables[vals], bits)?;
         self.sorts.push(s);
         self.note(format_args!("sort {slot} {bits} {keys} {vals}"));
@@ -181,10 +204,10 @@ impl Pipe {
 
     /// Submits everything and returns the final status with the tables.
     pub fn finish(self) -> Result<(Status, Done)> {
-        let Pipe { gpu, st, rec, tables, order, left, scans, compacts, sorts, sizes, .. } = self;
+        let Pipe { gpu, st, rec, tables, order, left, scans, compacts, sorts, sizes, scratch, .. } = self;
         let cmds = rec.finish()?;
         cmds.run()?;
-        drop((scans, compacts, sorts, sizes)); // not before the run
+        drop((scans, compacts, sorts, sizes, scratch)); // not before the run
         if gpu.profiling() { cmds.print_profile()?; }
         if let Some((_, file)) = dump_request() {
             let mut out = vec![];

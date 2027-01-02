@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2027-01-01. Milestones 0 to 11 are done.
+Status: draft 2, 2027-01-01. Milestones 0 to 12 are done, and 13 up to 13.7.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -177,8 +177,12 @@ ratio) and about one node and three instructions per token **[estimate]**:
 | Sort and scan scratch | 10 |
 | **Total** | **about 40** |
 
-The v1 limit is 64 MiB of preprocessed source, needing roughly 2.5 GB. The card should allow several
-times that.
+The v1 limit is 64 MiB of source. In fact the tables for that need nearly all of the 16 GB, as there are far more of them than this estimate assumed.
+Beyond what is free, Windows keeps some tables in the computer's own memory, and passes that use those take 10 times as long or more. So:
+
+- The tables of code generation (`ITEM`, `IVAR`, `CAND`, `INST`, `JROW`) lie in the memory of tables that are no longer needed (`DEAD` in
+  `src/compile.rs`). A kernel in `gen.cl`, `image.cl` or `diag.cl` must not use a column listed there.
+- All compacts and sorts share one scratch buffer.
 
 ## 5. Lexer
 
@@ -486,14 +490,25 @@ in the tables of instances.
 - *Frames.* Instances use the frame of the function around them, and calls that follow each other share their part of it, as well as registers. Slots go on from
   the call's own slot. Functions that are only ever inlined get no code of their own.
 
+**Arithmetic with constants.** Products by 1, 3, 5 or 9 times a power of two are `lea` and a shift (`times`). Division by a constant multiplies by 2^n / v
+rounded up and keeps the high half (`divide_by`). For 32-bit numbers n is 64, which is always exact. 64-bit ones need a factor of 65 bits,
+so its top bit is an addition. Powers of two are shifts. Differences of pointers are exact, so they multiply by the inverse of the size modulo 2^64.
+
+**Elements as operands.** `sum += a[i]` and `a[i] < x` read the element in the instruction itself (`is_element`). It is read late, so nothing between
+may have a side effect. On the left of a comparison the index must also be a variable, because the right side reuses the slot of the index.
+
 ### 9.2 Emission
 
 These steps are for one instance. Its tokens are rows of `ITEM`.
 
-1. A token emits its own code first: branches for `if`, `&&`, `?`, and so on.
-2. Then come the nodes that end at that token, innermost first, and then the back-jumps of loops that end there.
-3. A measuring run gives each token's length, and a scan gives its offset. All branches are 32-bit, so lengths never depend on distance.
-4. The same code runs again and writes bytes. Branch targets are computed from the offsets.
+1. A token emits its own code first: branches for `if`, `&&`, `?`, and so on. Then come the nodes that end at that token, innermost first.
+2. `loop_moves` decides where each row goes (`it_at`). Code is in the order of the tokens, except that a loop's test comes after its body, and the step of a `for`
+   in between, so each round takes one jump. What is inside a part moves along with it. So a row moves by a sum over the loops around it, which a scan adds up.
+   A loop starts with a jump to its test, unless the test is a constant.
+3. A measuring run gives each row's length, and a scan gives its offset. Jumps count as long ones at first.
+4. Twice, rows with jumps (`JROW`) mark those that fit in one byte and are measured again. Shorter jumps only bring code closer together,
+   so a mark never becomes wrong. Only the first 32 jumps of a row can be short.
+5. The same code runs again and writes bytes. Branch targets are computed from the offsets.
 
 ### 9.3 Windows x64 rules
 
@@ -570,6 +585,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M13.4 | Local variables in registers | |
 | M13.5 | Small functions inlined | |
 | M13.6 | Members of small structs in registers; registers shared by lifetime; conditions without values | |
+| M13.7 | Loops tested at the bottom, short jumps, arithmetic with constants, elements of arrays as operands | |
 
 M0 to M12 are done:
 
@@ -594,6 +610,8 @@ M0 to M12 are done:
   - In C23 `scanf` works like `printf`: only formats with `%b`, `%i`, or lengths such as `w32` are read by our own code.
   - `vscanf` and its relatives take up to 24 arguments. `at_quick_exit` keeps a list for each source file.
   - Constant expressions are worked out with the default rounding, whatever `fesetround` says.
+- **M13.7** also fixed an endless loop: a `return` that ended both a loop's body and its function, as in `while (n) return n; }`, went on with the loop.
+  The random programs had no such functions. Now they do, and they divide by constants and use loop variables as indexes.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.
 
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,
@@ -629,6 +647,7 @@ including writing a PE file from the GPU.
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
 | M8 compiles 64 MiB in one submission | 2,364 different random programs in one file of 66,883,509 bytes | Same output as Clang; 257 ms of GPU time, longest pass 26 ms, 0.84 s in all. Clang `-O0` took 28.5 s |
 | M13 still compiles that much quickly | 2,222 such programs, 65,982,641 bytes | Same output; 391 ms of GPU time, longest pass 37 ms, 0.99 s in all. Clang `-O0` took 23.8 s |
+| Too little GPU memory is slow, not fatal | 2,456 programs, 66,992,430 bytes, with 2 GiB of the GPU in use by the desktop | M13.6 took 0.9 to 1.6 s of GPU time, and M13.7 at first 3.0 s, nearly all in `gen_code`. With memory shared as in 4.8, 450 to 620 ms. At 32 MiB, M13.7 takes 233 ms and M13.6 197 |
 | Empty passes cost time | `spheres.c`, three attempts of 933 passes each | 4 ms of GPU time in 24 to 30 ms: about 25 µs between passes, even if they have nothing to do. Attempts that only look for headers now stop after the preprocessor, and attempts use the same table memory again: 150 ms in all instead of 200 |
 | M8 loads headers quickly | `windows.h`, 276,862 tokens | 251 ms of GPU time for the last attempt, after 13 attempts of 1 to 6 ms. In M7 about a dozen attempts each repeated the walk, at up to 352 ms |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |

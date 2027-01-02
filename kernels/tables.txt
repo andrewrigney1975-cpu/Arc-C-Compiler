@@ -1,6 +1,6 @@
 # Every pipeline table: slot (what one row describes), element type, names.
 # build.rs turns this into `struct Ctx` for kernels and TABLES for the host.
-slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2 TU LEX DIR TREE3 EVT MAC RNG ASM SEG POOL INC REQ WSTK ROUND XROUND LATE ELEM DUP REF SITE INST IVAR ITEM CAND
+slots FILE RAW SRC RCHUNK CHUNK REGION TOK NAME BRK FUNC DS DCL EXPR REC IMP CODE STRS TEMPS DATA BSS OUT DIAG HIST TMP LINK TREE TREE2 TU LEX DIR TREE3 EVT MAC RNG ASM SEG POOL INC REQ WSTK ROUND XROUND LATE ELEM DUP REF SITE INST IVAR ITEM CAND JROW
 
 LINK   uint   link
 FILE   uint   raw_off name_off name_len file_off file_dir inc_first inc_count
@@ -117,5 +117,8 @@ IVAR   uchar  iv_reg iv_frame iv_mem
 # Rows of IVAR that want a register, and the rows of ITEM between which they need it
 CAND   uint   cd_row cd_host cd_lo cd_hi cd_first cd_end cd_state
 # The tokens of each instance, in the order of the code
-ITEM   uint   it_tok it_inst it_len off self_len exit_len
+ITEM   uint   it_tok it_inst self_len exit_len it_tmp it_flag it_brief
+# it_at is the place of a row in the code; it_len and off are by place. JROW lists the rows with jumps
+ITEM   uint   it_at it_len off
+JROW   uint   jr_row
 OUT    uchar  out

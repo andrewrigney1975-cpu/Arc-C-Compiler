@@ -69,7 +69,7 @@ All measured on an Arc A770 16 GB. "Matches" means compared with Clang.
 |---|---|
 | Random C programs, compiled and run | 3,000 of 3,000 print the same output |
 | Preprocessor on 32 Windows headers, including `windows.h` | 718,966 of 718,966 tokens match |
-| 66.0 MB of source: 2,222 random programs in one file | Same output; 391 ms of GPU time, 0.99 s in all (Clang `-O0`: 23.8 s) |
+| 67.0 MB of source: 2,456 random programs in one file | Same output; 450 to 620 ms of GPU time, 1.0 to 1.4 s in all (Clang `-O0`: 25 to 31 s) |
 
 GPU time leaves out starting up and copying data. Small files gain little: starting up takes most of the time, about
 0.1 s. arccc accepts up to 64 MiB of source and headers at once.
@@ -80,7 +80,7 @@ GPU time leaves out starting up and copying data. Small files gain little: start
 
 | Compiler | Compile | Machine code | Run |
 |---|---|---|---|
-| arccc | 125 ms | 36,884 bytes | 6.7 s |
+| arccc | 135 ms | 35,899 bytes | 6.1 s |
 | arccc before optimisation | 148 ms | 63,603 bytes | 40.2 s |
 | Clang `-O0` | 143 ms | 46,616 bytes | 15.3 s |
 | Clang `-O2` | 268 ms | 31,976 bytes | 3.2 s |
