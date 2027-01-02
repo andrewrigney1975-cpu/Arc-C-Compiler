@@ -80,7 +80,7 @@ GPU time leaves out starting up and copying data. Small files gain little: start
 
 | Compiler | Compile | Machine code | Run |
 |---|---|---|---|
-| arccc | 132 ms | 34,625 bytes | 5.7 s |
+| arccc | 127 ms | 31,779 bytes | 4.8 s |
 | arccc before optimisation | 148 ms | 63,603 bytes | 40.2 s |
 | Clang `-O0` | 143 ms | 46,616 bytes | 15.3 s |
 | Clang `-O2` | 268 ms | 31,976 bytes | 3.2 s |

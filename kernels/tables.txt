@@ -113,7 +113,7 @@ INST   uchar  in_hidden in_home
 IVAR   uint   iv_inst iv_use iv_loc iv_off iv_weight iv_ty iv_obj iv_owner iv_self iv_flag
 # The loops around its first value, and the first and last row of ITEM that use it; the last is NONE if its whole block may
 IVAR   uint   iv_nest iv_first iv_last
-IVAR   uchar  iv_reg iv_frame iv_mem
+IVAR   uchar  iv_reg iv_frame iv_mem iv_ext
 # Rows of IVAR that want a register, and the rows of ITEM between which they need it
 CAND   uint   cd_row cd_host cd_lo cd_hi cd_first cd_end cd_state cd_from cd_to
 # The tokens of each instance, in the order of the code

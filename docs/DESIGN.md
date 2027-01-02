@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2027-01-02. Milestones 0 to 12 are done, and 13 up to 13.8.
+Status: draft 2, 2027-01-02. Milestones 0 to 12 are done, and 13 up to 13.9.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -446,6 +446,8 @@ calls without extra work. Floating-point temporaries that outlive a call travel 
 
 Functions save only the slot registers they use.
 
+**Floating-point constants** other than 0 are in memory next to the strings, where operators read them directly (`pooled`). They need no register, also in loops.
+
 **Operands used in place.** `places` finds the nodes that name a place in memory at a fixed distance from a variable or from a pointer in a slot, such as
 `p->a[2].x`. `fold_nodes` then marks nodes whose user can take the place, its value, or a constant directly as an x86 operand. These emit no code, but keep
 their slot number, so slots need no second count. A value is then read later than in its turn, so that is allowed only if nothing between it and its user has a
@@ -457,7 +459,8 @@ them. So an argument needs no copy if it is such a variable and the function, wh
 the variable it initialises or is assigned to, if no argument mentions that variable, and `return f(x)` passes on the caller's own place for the result.
 
 **Floating point.** A floating-point temporary in slots 0 to 3 is in `xmm2` to `xmm5` instead, if nothing between it and its user has a side effect. Calls
-may overwrite these registers, so the others stay in their slots as raw bits, and functions have no more registers to save.
+may overwrite these registers. Operands that must outlive a call, as in `x * x - dot(d, d)`, get a row in `IVAR` instead, like a temporary struct (`F_KEEP`).
+So they compete for `xmm6` to `xmm15` by lifetime and number of uses, as variables do. Those that get no register stay in their slots as raw bits.
 
 **Variables in registers.** Numbers and pointers whose address is never taken, and which are not `volatile`, may live in a register, as may the addresses of
 structs passed by address. Slots take the preserved integer registers from the first on, and variables get what is left from the last on, plus `xmm6` to `xmm15`.
@@ -501,6 +504,10 @@ in the tables of instances.
 **Arithmetic with constants.** Products by 1, 3, 5 or 9 times a power of two are `lea` and a shift (`times`). Division by a constant multiplies by 2^n / v
 rounded up and keeps the high half (`divide_by`). For 32-bit numbers n is 64, which is always exact. 64-bit ones need a factor of 65 bits,
 so its top bit is an addition. Powers of two are shifts. Differences of pointers are exact, so they multiply by the inverse of the size modulo 2^64.
+
+**Indexes.** An `int` that is extended to 64 bits somewhere, as an index is, always has the extended value in its register (`iv_ext`), so using it takes no
+instruction. Steps by a constant are 64-bit additions, which is right because `int` may not overflow. Every other way of storing it extends it, so such values are
+not computed in place, and share a register only with another of their kind.
 
 **Elements as operands.** `sum += a[i]` and `a[i] < x` read the element in the instruction itself (`is_element`). It is read late, so nothing between
 may have a side effect. On the left of a comparison the index must also be a variable, because the right side reuses the slot of the index.
@@ -595,7 +602,7 @@ correctly, but declare things with language extensions that the parser does not 
 | M13.6 | Members of small structs in registers; registers shared by lifetime; conditions without values | |
 | M13.7 | Loops tested at the bottom, short jumps, arithmetic with constants, elements of arrays as operands | |
 | M13.8 | Values computed where they go, copies that share a register | |
-| M13.9 | Repeated expressions reused, fixed work moved out of loops | |
+| M13.9 | Floating-point temporaries in registers across calls, constants as operands in memory, indexes that stay extended, fewer copies of operands | |
 
 M0 to M12 are done:
 
@@ -625,6 +632,13 @@ M0 to M12 are done:
 - **M13.8** was going to be what is now M13.9. A profile of the ray tracer showed that 41% of the instructions in its hottest code were copies between registers
   and 3% worked out addresses, so copies came first. 30% are still copies. Some floating-point values also go through integer registers, where an inlined call
   comes between a value and its use.
+- **M13.9** was planned as reusing repeated expressions and moving fixed work out of loops. Hand-written variants of the ray tracer's loop over the spheres
+  showed that the four changes in the table make it as fast as Clang's (2.8 to 2.9 ns a sphere, from 3.3 to 3.6), and only together. Moving loads from
+  memory out of the loop gained little, and would need proof that no store changes them, so that is left out. Clang's own lead does not
+  come from vectors or unrolling: without them, and even with `-O1`, its program is as fast. Stepping addresses along (`spheres[i]`) is also left out for now:
+  only indexes stay extended. Lifetimes now end exactly where a value is last used, which first went wrong: in `a * f(x)` with `f` inlined, `a` must outlive the
+  body of `f`, though both end at the same `)`. Every test passed, and only the picture of the ray tracer was wrong. The random programs now have
+  chains of such calls, and find the mistake if it is put back.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.
 
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,
@@ -660,7 +674,7 @@ including writing a PE file from the GPU.
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
 | M8 compiles 64 MiB in one submission | 2,364 different random programs in one file of 66,883,509 bytes | Same output as Clang; 257 ms of GPU time, longest pass 26 ms, 0.84 s in all. Clang `-O0` took 28.5 s |
 | M13 still compiles that much quickly | 2,222 such programs, 65,982,641 bytes | Same output; 391 ms of GPU time, longest pass 37 ms, 0.99 s in all. Clang `-O0` took 23.8 s |
-| Too little GPU memory is slow, not fatal | 2,456 programs, 66,992,430 bytes, with 2 GiB of the GPU in use by the desktop | M13.6 took 0.9 to 1.6 s of GPU time, and M13.7 at first 3.0 s, nearly all in `gen_code`. With memory shared as in 4.8, 450 to 620 ms. At 32 MiB, M13.7 takes 233 ms and M13.6 197. M13.8 takes 466 ms and 238 ms |
+| Too little GPU memory is slow, not fatal | 2,456 programs, 66,992,430 bytes, with 2 GiB of the GPU in use by the desktop | M13.6 took 0.9 to 1.6 s of GPU time, and M13.7 at first 3.0 s, nearly all in `gen_code`. With memory shared as in 4.8, 450 to 620 ms. At 32 MiB, M13.7 takes 233 ms and M13.6 197. M13.8 takes 466 ms and 238 ms. M13.9 at first took 2.9 to 3.7 s, as six tables of 96 MiB just missed fitting in the memory of finished ones: they had slightly more rows, and sizes were compared after rounding up. Now 495 ms and 260 ms |
 | Empty passes cost time | `spheres.c`, three attempts of 933 passes each | 4 ms of GPU time in 24 to 30 ms: about 25 µs between passes, even if they have nothing to do. Attempts that only look for headers now stop after the preprocessor, and attempts use the same table memory again: 150 ms in all instead of 200 |
 | M8 loads headers quickly | `windows.h`, 276,862 tokens | 251 ms of GPU time for the last attempt, after 13 attempts of 1 to 6 ms. In M7 about a dozen attempts each repeated the walk, at up to 352 ms |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |

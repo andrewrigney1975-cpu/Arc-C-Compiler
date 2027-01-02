@@ -72,7 +72,7 @@ impl Pipe {
             if self.tables.contains_key(name) { continue; }
             let len = (self.cap(slot) * width).div_ceil(4);
             let size = len.next_multiple_of(16);
-            let home = room.iter_mut().find(|(d, taken)| late.contains(&slot) && taken + size <= self.tables[d].len());
+            let home = room.iter_mut().find(|(d, taken)| late.contains(&slot) && taken + len <= self.tables[d].len());
             let b = match home {
                 Some((d, taken)) => { *taken += size; self.tables[d].part(*taken - size, len) }
                 None => self.gpu.alloc(len)?,

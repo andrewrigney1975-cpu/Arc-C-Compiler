@@ -152,6 +152,48 @@ class Gen:
     def ending(s, leave):
         """The last statement of a function, which may be at the end of loops too."""
         return s.r.choice(["@", "@", "@", "for (;;) @", "while (acc | 1) @", "for (; acc | 1; acc++) @", "do @ while (1);", "if (acc & 1) @ else while (1) for (;;) @", "while (1) { if (acc & 1) @ acc++; }"]).replace("@", leave)
+    def chains(s):
+        """Small functions that call each other and keep many values at once, so that inlined copies compete for registers."""
+        r, text, made = s.r, "typedef struct { double x, y, z; } V3;\nstatic V3 v3(double x, double y, double z) { V3 v; v.x = x; v.y = y; v.z = z; return v; }\n", []
+        for i in range(r.randint(3, 7)):
+            t = r.choice(["double", "double", "float", "unsigned", "unsigned long long", "V3"]); own = ["x", "y"]; real = t in ("double", "float")
+            mine = [f for f, u in made if u == t]
+            def atom(): return r.choice(own) if r.random() < .8 else f"({t}){r.randint(1, 9)}"
+            def value(d):
+                if d <= 0 or r.random() < .15: return atom()
+                k = r.randrange(10)
+                if k < 4 and mine: return f"{r.choice(mine)}({value(d - 1)}, {value(d - 2)})"
+                if k == 4: return f"-({value(d - 1)})"
+                if k == 5: return f"({t})({'float' if real else 'unsigned short'})({value(d - 1)})"
+                if k == 6: return f"({value(d - 1)} < {value(d - 1)} ? {value(d - 1)} : {value(d - 1)})"
+                return f"({value(d - 1)} {r.choice('+-*')} {value(d - 1)})"
+            def vector(d):
+                if d <= 0 or r.random() < .1: return r.choice(own)
+                if mine and r.random() < .5: return f"{r.choice(mine)}({vector(d - 1)}, {vector(d - 2)})"
+                member = lambda: f"{r.choice(own)}.{r.choice('xyz')}"
+                part = lambda: f"{member()} {r.choice('+-*')} {member() if r.random() < .5 else str(r.randint(1, 9)) + '.5'}"
+                return f"v3({part()}, {part()}, {part()})"
+            make = vector if t == "V3" else value
+            body = ""
+            for j in range(r.randint(0, 6)):
+                k = r.randrange(6); a = f"l{j}"
+                if k < 4 or t == "V3": body += f"{t} {a} = {make(2)}; "
+                elif k == 4:
+                    step = f"{a} {r.choice(['=', '+=', '*=', '-='])} {value(1)}"
+                    body += f"{t} {a} = {atom()}; {{ int i; for (i = 0; i < {r.randint(1, 4)}; i++, {step}) {r.choice(own)} {r.choice(['=', '+=', '-='])} {value(2)}; }} "
+                else: body += f"{t} {a}; {a} = ({r.choice(own)} {r.choice(['=', '+='] if t != 'V3' else ['='])} {atom()}, {value(2)}); "
+                own.append(a)
+                if r.random() < .25: body += f"{r.choice(own)} = {make(2)}; "
+                if r.random() < .15 and t != "V3": body += f"if ({atom()} > {atom()}) return {value(2)}; "
+            text += f"{r.choice(['static ', 'static ', ''])}{t} c{i}({t} x, {t} y) {{ {body}return {make(3)}; }}\n"; made.append((f"c{i}", t))
+        show = ""
+        for f, t in made:
+            for _ in range(2):
+                n = [r.randint(-9, 9) for _ in range(6)]
+                if t == "V3": show += f'{{ V3 v = {f}(v3({n[0]}, {n[1]}, {n[2]}), v3({n[3]}, {n[4]}, {n[5]})); printf("{f} %016llx %016llx %016llx\\n", bits(v.x), bits(v.y), bits(v.z)); }}\n'
+                elif t in ("double", "float"): show += f'printf("{f} %016llx\\n", bits({f}({n[0]}, {n[1]})));\n'
+                else: show += f'printf("{f} %llu\\n", (unsigned long long){f}({n[0]}, {n[1]}));\n'
+        return text, show
     def program(s):
         text = "int printf(const char *, ...);\n"
         for _ in range(s.r.randint(0, 3)):
@@ -175,7 +217,9 @@ class Gen:
             s.fields = keep
         s.shared = len(s.arrays)
         text += "typedef union { double d; unsigned long long u; } Bits;\nstatic unsigned long long bits(double d) { Bits b; b.d = d; return d != d ? 1 : b.u; }\n"
+        more, show = s.chains() if s.r.random() < .5 else ("", "")
         text += "static int clip(double d) { return d > -2e9 && d < 2e9 ? (int)d : 7; }\n"
+        text += more
         if s.r.random() < .7:
             for _ in range(3): s.n += 1; g = f"r{s.n}"; text += f"{s.r.choice(['double', 'float'])} {g} = {s.real(3, [], True)};\n"; s.reals.append(g)
             for i in range(2):
@@ -210,6 +254,7 @@ class Gen:
             text += f'printf("{o} size %d %d %d\\n", (int)sizeof {o}, (int)sizeof(union u{k}), (int)sizeof(struct w{k}));\n'
             for p in s.structs[k]: text += f'printf("{o}{p} %lld\\n", (long long){o}{p});\n'
         for a in s.arrays: text += f'for (int i = 0; i < 8; i++) printf("{a}[%d] %lld\\n", i, (long long){a}[i]);\n'
+        text += show
         return text + "return (int)(h ^ (h >> 32)); }\n"
 
 def clang(args):

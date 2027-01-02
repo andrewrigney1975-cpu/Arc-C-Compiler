@@ -23,3 +23,5 @@ date,commit,compiler,program,compile_ms,exe_bytes,code_bytes,run_s,note
 2027-01-02,2d8e8a1+,arccc,integers,126,3584,1865,0.45,loops tested at the bottom; short jumps; division by constants; elements as operands
 2027-01-02,d757ebe+,arccc,spheres,132,37376,34625,5.73,"M13.8: values computed where they go, copies that share a register"
 2027-01-02,d757ebe+,arccc,integers,125,3584,1820,0.45,"M13.8: values computed where they go, copies that share a register"
+2027-01-02,df0d0be+,arccc,spheres,127,36352,31779,4.80,M13.9: floating-point values in registers across calls; constants in memory; indexes stay extended; exact lifetimes
+2027-01-02,df0d0be+,arccc,integers,121,3584,1766,0.41,M13.9: floating-point values in registers across calls; constants in memory; indexes stay extended; exact lifetimes

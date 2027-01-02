@@ -337,7 +337,7 @@ impl Input {
             (TU, units), (DIR, bytes / 48 + files + 64), (EVT, bytes / 64 + 64 * (units + 1)), (RNG, bytes / 48 + 64 * (units + 1)), (ASM, tokens),
             (SEG, tokens / 8 + 64), (POOL, tokens * 8 + 65536), (INC, self.inc[0].len()), (REQ, 256), (WSTK, 512 * units), (ROUND, (2 + bytes / 200_000).min(MAX_ROUNDS as usize / 2)), (XROUND, 2),
             (BRK, tokens), (FUNC, bytes / 32 + 16), (DS, tokens / 2), (DCL, tokens / 2), (EXPR, tokens / 2), (REC, tokens / 4 + 16), (LATE, tokens / 64 + 64), (ELEM, tokens / 16 + 64), (DUP, tokens / 64 + 64), (REF, tokens / 16 + 64), (SITE, tokens / 16 + 64),
-            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens + 32768), (ITEM, tokens + tokens / 2 + 32768), (CAND, tokens / 2 + 4096), (JROW, tokens / 2 + 4096),
+            (INST, bytes / 32 + tokens / 16 + 4096 + 16), (IVAR, tokens.max(tokens / 2 + 32768)), (ITEM, tokens + tokens / 2 + 32768), (CAND, tokens / 2 + 4096), (JROW, tokens / 2 + 4096),
             (IMP, 1024), (STRS, u32::MAX as usize), (TEMPS, u32::MAX as usize), (DATA, u32::MAX as usize), (BSS, u32::MAX as usize),
             (CODE, u32::MAX as usize), (OUT, bytes * 4 + 8192), (DIAG, self.names.len() + 256 * (units + 1)),
             (TMP, u32::MAX as usize), (LINK, 16),
@@ -797,8 +797,6 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.one("import_clear", "ctx 0")?;
     p.pass(TOK, "import_uses", 0)?;
     p.one("import_layout", "ctx 0")?;
-    p.pass(TOK, "string_sizes", 0)?;
-    p.scan(TOK, STRS, "t0", "str_off")?;
     p.pass(DCL, "data_sizes", 0)?;
     p.scan(DCL, DATA, "t_data", "dcl_data")?;
     p.scan(DCL, BSS, "t_bss", "dcl_bss")?;
@@ -821,18 +819,20 @@ fn generate(p: &mut Pipe) -> Result<()> {
     p.pass(DCL, "var_piece_count", 0)?;
     p.scan(DCL, TMP, "t_bss", "dcl_pc")?;
     p.one("piece_total", "ctx 0")?;
-    p.pass(TOK, "temp_piece_count", 0)?;
-    p.scan(TOK, TMP, "t0", "tok_pc")?;
-    p.pass(DCL, "local_size", 0)?;
-    p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
-    p.pass(FUNC, "frames", 0)?;
-    p.pass(TOK, "named_results", 0)?;
-    p.pass(FUNC, "param_offsets", 0)?;
     p.pass(TOK, "slot_delta", 0)?;
     p.scan(TOK, TMP, "t1", "sd")?;
     p.pass(TOK, "effects", 0)?;
     p.scan(TOK, TMP, "t0", "eff")?;
     p.pass(TOK, "fold_nodes", 0)?;
+    p.pass(TOK, "temp_piece_count", 0)?;
+    p.scan(TOK, TMP, "t0", "tok_pc")?;
+    p.pass(TOK, "string_sizes", 0)?;
+    p.scan(TOK, STRS, "t0", "str_off")?;
+    p.pass(DCL, "local_size", 0)?;
+    p.scan(DCL, TMP, "dcl_size", "dcl_loc")?;
+    p.pass(FUNC, "frames", 0)?;
+    p.pass(TOK, "named_results", 0)?;
+    p.pass(FUNC, "param_offsets", 0)?;
     p.pass(TOK, "frame_needs", 0)?;
     checkpoint(p, true)?;
     inline(p)?;
