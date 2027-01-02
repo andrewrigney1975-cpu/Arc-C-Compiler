@@ -774,10 +774,15 @@ fn inline(p: &mut Pipe) -> Result<()> {
     p.pass(IVAR, "mem_flags", 0)?;
     p.pass(IVAR, "cand_flag", 0)?;
     p.compact(IVAR, CAND, "iv_self", "iv_flag", "cd_row")?;
+    p.pass(IVAR, "copy_clear", 0)?;
+    p.pass(ITEM, "copy_marks", 0)?;
     p.pass(CAND, "cand_lives", 0)?;
+    p.pass(CAND, "cand_copies", 0)?;
     p.pass(CAND, "cand_range", 0)?;
     for round in 1..=COLOUR_ROUNDS { p.pass(CAND, "cand_round", round)?; }
-    p.pass(CAND, "cand_done", 0)
+    p.pass(CAND, "cand_done", 0)?;
+    p.pass(INST, "result_homes", 0)?;
+    p.pass(ITEM, "node_homes", 0)
 }
 
 /// Times that jumps are made shorter. Each may bring more of them within reach.

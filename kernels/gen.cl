@@ -940,7 +940,7 @@ static void emit_arguments(Out *o, uint t, uint s) {
         uint d = params_next(c, &q);
         if (d == NONE) return;
         uint row = c->in_var[child] + d - c->fn_dcl[g], own = c->iv_reg[row], a = argument(c, t, k), ty = c->dcl_type[d];
-        if (!c->dcl_weight[d] || c->iv_frame[row] || c->iv_use[row] != row) continue;
+        if (!c->dcl_weight[d] || c->iv_frame[row] || c->iv_use[row] != row || c->it_home[row_of(o, a)]) continue;
         Arg v = arg_of(o, a, s + 1 + k, R10), to = {own >= XMM ? A_XMM : own ? A_REG : A_ADDR, own ? own & 31 : RBP, own ? 0 : c->iv_loc[row], ty, false, 0};
         if (own || v.kind == A_XMM) { store_arg(o, to, v, is_scalar(ty) ? ty : TY_ULLONG); continue; }
         fetch(o, RAX, v);
@@ -987,7 +987,7 @@ static void emit_call(Out *o, uint t, uint s) {
             b2(o, 0xd0ff); // call rax
         }
     }
-    if (is_float(c->ty[t]) && !(c->fold[t] & (F_XMM | F_UNUSED))) bn(o, RAX_FROM_XMM0, 5);
+    if (is_float(c->ty[t]) && !(c->fold[t] & (F_XMM | F_UNUSED)) && c->it_home[row_of(o, t)] < XMM) bn(o, RAX_FROM_XMM0, 5);
     if (!hidden && is_struct(c, c->ty[t])) { // a small struct came back in rax
         mem(o, 1, 0x89, RAX, RBP, temp_offset(o, t));
         mem(o, 1, 0x8d, RAX, RBP, temp_offset(o, t));
@@ -995,6 +995,12 @@ static void emit_call(Out *o, uint t, uint s) {
     if (hidden && inlined && !(known & (CF_RETURN | CF_VAR)) && !is_direct(c, t)) mem(o, 1, 0x8d, RAX, RBP, temp_offset(o, t));
 }
 
+// Does reading operand a need register reg, which is a number as in Arg, plus XMM for xmm registers?
+static bool needs_reg(Arg a, uint reg) {
+    if (a.kind == A_IMM) return false;
+    if (a.kind == A_XMM) return reg == XMM + a.reg;
+    return a.reg == reg || (a.index && a.index - 1 == reg);
+}
 static void emit_node(Out *o, uint t) {
     constant Ctx *c = o->c;
     uint r = c->role[t], k = c->kind[t], ty = c->ty[t], conv = c->conv[t], flags = c->fold[t];
@@ -1003,14 +1009,17 @@ static void emit_node(Out *o, uint t) {
     uint have = value_type(c, t);
     if (!needs_code(have, conv)) conv = TY_NONE;
     bool passed = is_struct(c, ty) && is_argument(c, t);
-    uint reg = s < 7 && conv == TY_NONE && !passed ? slot_reg[s] : RAX; // where the value goes at once if possible
+    uint home = c->it_home[row_of(o, t)], into = home ? home : s < 7 ? slot_reg[s] : RAX; // the register that the value ends in, or rax
+    uint reg = conv == TY_NONE && !passed ? into : RAX; // where the value goes at once if possible
+    bool in_xmm = home ? home >= XMM : (flags & F_XMM) != 0, in_xmm0 = false, in_reg = false, in_rax = true; // else the value is already in the slot
+    uint xmm = home ? home - XMM : 2 + s - o->slot;
     if (is_imm(c, t)) { // already converted
-        if (flags & F_XMM) { load_imm(o, RAX, c->cval[t]); xmm_from(o, 2 + s - o->slot, RAX); return; }
-        reg = s < 7 ? slot_reg[s] : RAX;
-        load_imm(o, reg, c->cval[t]);
-        if (s >= 7) put(o, s, RAX);
+        if (in_xmm) { load_imm(o, RAX, c->cval[t]); xmm_from(o, xmm, RAX); return; }
+        load_imm(o, into, c->cval[t]);
+        if (into == RAX) put(o, s, RAX);
         return;
     }
+    if (r == N_CALL && c->site[c->hi[t]] && c->in_home[o->inst + 1 + c->seq_inst[c->hi[t]] - c->seq_inst[c->func_tok[o->f]]]) return; // every return has put it there
     bool copied = passed && (c->calls[t] & CF_COPY);
     uint from = is_struct(c, ty) && r != N_CALL ? split_object(c, o->inst, t) : NONE;
     if (from != NONE) { // no address is needed
@@ -1022,8 +1031,7 @@ static void emit_node(Out *o, uint t) {
         if (to == NONE && !is_direct(c, t)) { mem(o, 1, 0x8d, RAX, RBP, temp_offset(o, t)); put(o, s, RAX); }
         return;
     }
-    bool in_xmm = flags & F_XMM, in_xmm0 = false, in_reg = false, in_rax = true; // else the value is already in the slot
-    if (in_xmm && conv == TY_NONE) reg = XMM + 2 + s - o->slot;
+    if (in_xmm && conv == TY_NONE) reg = XMM + xmm;
     switch (r) {
         case N_STR: mem(o, 1, 0x8d, RAX, RIP, c->link[L_STRS] + c->str_off[t] - c->link[L_CODE]); break;
         case N_LITERAL: {
@@ -1068,7 +1076,7 @@ static void emit_node(Out *o, uint t) {
             Arg p = object_arg(o, of, s, R8);
             if (p.kind == A_REG && basic_size_of(ty) >= 4) { // count in the register itself
                 Arg by = {A_IMM, 0, 0, TY_LLONG, false, (ulong)(long)(int)step};
-                if (post && !(flags & F_UNUSED)) { fetch(o, RAX, p); put(o, s, RAX); }
+                if (post && !(flags & F_UNUSED)) { uint to = s < 7 ? slot_reg[s] : RAX; fetch(o, to, p); if (to == RAX) put(o, s, RAX); }
                 alu(o, X_ADD, is_wide(ty), p.reg, by);
                 if (post) in_rax = false; else if (!(flags & F_UNUSED)) fetch(o, RAX, p);
                 break;
@@ -1118,8 +1126,10 @@ static void emit_node(Out *o, uint t) {
             } else if (!assigns && IS_PTR(a_ty) && IS_PTR(b_ty) && k == '-') divide = size_of(c, a_ty - PTR);
             if (!assigns && (spare_bits(ty) || divide > 1)) reg = RAX;
             if (flags & F_FLAGS) { compare(o, op, as, a, b); return; }
+            if (!assigns && needs_reg(b, reg)) reg = reg >= XMM ? XMM : RAX; // it would be overwritten too early
             binary(o, op, as, reg, a, b);
             if (divide > 1) divide_exactly(o, divide);
+            if (!assigns && reg == XMM) { in_xmm0 = true; break; }
             if (!assigns) { cut(o, reg, ty); in_reg = true; break; }
             if (direct) { if (!(flags & F_UNUSED)) fetch(o, RAX, p); break; }
             if (reg == XMM && (flags & F_UNUSED) && !needs_code(as, ty)) {
@@ -1134,6 +1144,7 @@ static void emit_node(Out *o, uint t) {
             break;
         }
         case N_ASSIGN: {
+            if (c->it_home[row_of(o, x)]) return; // already there, and nobody needs the value
             Arg v = arg_of(o, x, s + 1, R10), to = object_arg(o, l, s, R8);
             uint bits = bits_of(c, l);
             if (is_struct(c, ty)) { // the value is the left side's address
@@ -1159,6 +1170,14 @@ static void emit_node(Out *o, uint t) {
             break;
         }
         case N_CALL:
+            if ((c->calls[t] & CF_SQRT) && reg >= XMM) {
+                Arg v = arg_of(o, c->rc[t], s + 1, R10);
+                if (v.kind != A_XMM && v.kind != A_MEM) { fetch_xmm(o, 0, v, TY_DOUBLE); v.kind = A_XMM; v.reg = 0; }
+                b1(o, 0xf2);
+                if (v.kind == A_MEM) mem_arg(o, 0, 0x0f51, reg - XMM, v); else rr(o, 0, 0x0f51, reg - XMM, v.reg);
+                in_reg = true;
+                break;
+            }
             emit_call(o, t, s);
             in_xmm0 = in_xmm && is_float(ty);
             if (by_address(c, ty) && ((c->calls[t] & (CF_RETURN | CF_VAR)) || is_direct(c, t))) return; // nobody asks for the address
@@ -1195,13 +1214,20 @@ static void emit_node(Out *o, uint t) {
             mem(o, 1, 0x8d, RAX, RBP, at);
         }
     }
-    if (!in_rax && conv == TY_NONE && !in_xmm) return;
+    if (!in_rax && conv == TY_NONE && !in_xmm && !home) return;
+    if (!in_rax && conv == TY_NONE && !in_xmm && s < 7) { rr(o, 1, 0x8b, home, slot_reg[s]); return; }
     if (!in_rax) get(o, RAX, s);
+    if (conv != TY_NONE && into != RAX && !in_xmm0 && is_int(have) && !is_bitint(have) && (IS_PTR(conv) || (is_int(conv) && !is_bitint(conv) && basic_size(conv) == 8))) {
+        rr(o, !is_unsigned(have), is_unsigned(have) ? 0x8b : 0x63, into, RAX); // extends 32 bits
+        return;
+    }
     if (in_xmm0 && conv != TY_NONE) { bn(o, RAX_FROM_XMM0, 5); in_xmm0 = false; }
     if (conv != TY_NONE) in_xmm0 = convert(o, have, conv);
-    if (!in_xmm) { if (in_xmm0) bn(o, RAX_FROM_XMM0, 5); put(o, s, RAX); }
-    else if (in_xmm0) xmm_copy(o, 2 + s - o->slot, 0);
-    else xmm_from(o, 2 + s - o->slot, RAX);
+    if (!in_xmm) {
+        if (in_xmm0) bn(o, RAX_FROM_XMM0, 5);
+        if (home) rr(o, 1, 0x8b, home, RAX); else put(o, s, RAX);
+    } else if (in_xmm0) xmm_copy(o, xmm, 0);
+    else xmm_from(o, xmm, RAX);
 }
 
 // ---- Statement tokens and short-circuit operators -----------------------------
@@ -1320,7 +1346,7 @@ inline uint object_offset(Out *o, uint own) { return own & SYM_STR ? temp_offset
 static void emit_init(Out *o, uint root) {
     constant Ctx *c = o->c;
     uint ty = c->ini_ty[root], at = object_offset(o, c->ini_own[root]) + c->ini_off[root];
-    if (c->calls[strip_groups(c, root)] & CF_VAR) return; // already there
+    if ((c->calls[strip_groups(c, root)] & CF_VAR) || c->it_home[row_of(o, root)]) return; // already there
     Arg v = arg_of(o, root, o->slot + c->sd[c->lo[root]], R10), to = {A_ADDR, RBP, at, ty, false, 0};
     uint own = c->ini_own[root], row = own & SYM_STR ? NONE : c->iv_obj[o->var + own], piece = row == NONE || !is_scalar(ty) ? NONE : piece_at(c, c->dcl_type[own], c->ini_off[root]);
     if (row != NONE && c->iv_mem[row]) row = NONE;
@@ -1416,6 +1442,12 @@ static void emit_self(Out *o, uint t) {
             if (!o->root && !c->in_hidden[o->inst] && c->role[b] == N_ID && c->use[b] == c->fn_named[o->f]) { if (!last) jump(o, exit); return; } // already there
             Arg v = arg_of(o, root, o->slot, R10);
             uint as = c->conv[root] != TY_NONE ? c->conv[root] : type;
+            uint home = c->in_home[o->inst];
+            if (home) { // the register in which the caller wants it
+                if (!c->it_home[row_of(o, root)]) { if (home >= XMM) fetch_xmm(o, home - XMM, v, as); else fetch(o, home, v); }
+                if (!last) jump(o, exit);
+                return;
+            }
             uint to = c->in_obj[o->inst], from = split_object(c, o->inst, root);
             if (to != NONE && c->iv_mem[to]) to = NONE;
             if (by_address(c, type) && (to != NONE || from != NONE)) {
@@ -2144,7 +2176,7 @@ PASS(row_uses, S_ITEM) {
         if (own != NONE && c->dcl_kind[own] == D_VAR && !has_storage(c, own)) {
             uint row = var_row(c, n, own);
             touch(c, c->iv_use[row], n, t, i, i);
-            touch_all(c, c->iv_obj[row], n, t, i, i);
+            if (c->kind[t] != '=' || c->kind[t + 1] == '{') touch_all(c, c->iv_obj[row], n, t, i, i); // else nothing is stored yet
         } else if (c->lo[root] && returns(c, root)) touch_all(c, c->in_obj[n], n, t, i, i); // the result
     }
     if ((t & IT_AFTER) || c->nocode[t] || c->role[t] <= N_SEP || c->kind[t] == K_VA) return;
@@ -2176,6 +2208,67 @@ PASS(row_uses, S_ITEM) {
         if (to != NONE) atomic_add(ATOMIC(c->iv_weight[to + k]), weight);
     }
 }
+// Where the value of node t of instance n goes at once: to a variable or a member of a struct in pieces, by an assignment, an
+// initialiser, or as an argument of an inlined call. The result of an inlined call goes where that of the call goes, and if that is
+// no variable, to the register of the call's slot. row is the row of IVAR, or NONE; reg is its register, or the slot's, or 0.
+// n and t become the node whose value is stored.
+typedef struct { uint row, reg, n, t; } Target;
+static Target target_of(constant Ctx *c, uint n, uint t) {
+    bool result = false;
+    Target g = {NONE, 0, n, t};
+    for (uint k = 0; k <= INLINE_ROUNDS; k++) {
+        uint p = c->parent[t], own = c->ini_ty[t] != NONE ? c->ini_own[t] : SYM_STR;
+        g.n = n;
+        g.t = t;
+        if (p == NONE && c->ini_ty[t] == NONE) {
+            if (!returns(c, t) || c->in_up[n] == NONE) return g;
+            t = c->in_call[n];
+            n = c->in_up[n];
+            if (!is_scalar(c->ty[t]) || (c->fold[t] & (F_UNUSED | F_GONE)) || needs_code(value_type(c, t), c->conv[t])) return g;
+            result = true;
+            continue;
+        }
+        if (p == NONE) {
+            if (!(own & SYM_STR) && !c->ini_bits[t] && is_scalar(c->ini_ty[t]) && !has_storage(c, own)) {
+                uint v = var_row(c, n, own), first = c->iv_obj[v];
+                if (is_scalar(c->dcl_type[own])) { if ((c->dcl_var[own] & V_REG) && !c->iv_frame[v]) g.row = c->iv_use[v]; }
+                else if (first != NONE) { uint at = piece_at(c, c->dcl_type[own], c->ini_off[t]); if (at != NONE) g.row = first + at; }
+            }
+        } else if (c->role[p] == N_ASSIGN && c->rc[p] == t && (c->fold[p] & F_UNUSED)) {
+            uint l = strip_groups(c, c->lc[p]), d = c->role[l] == N_ID && c->kind[l] != K_VA ? c->use[l] : NONE;
+            if (!bits_of(c, l)) g.row = d == NONE ? node_piece(c, n, l) : NONE;
+            if (d != NONE && (c->dcl_kind[d] == D_VAR || c->dcl_kind[d] == D_PARAM) && is_scalar(c->ty[l]) && (c->dcl_var[d] & V_REG)) { uint v = var_row(c, n, d); if (!c->iv_frame[v]) g.row = c->iv_use[v]; }
+        } else if (is_argument(c, t)) {
+            uint after = c->role[p] == N_ARG && c->rc[p] == t, call = p, above = 0;
+            for (; c->role[call] == N_ARG; call = c->parent[call]) above++;
+            uint end = c->hi[call], child = n + 1 + c->seq_inst[end] - c->seq_inst[c->func_tok[c->in_fn[n]]];
+            if (c->site[end]) {
+                uint at = after ? c->aux[call] - above : 0, d;
+                Params q = params_begin(c, c->dcl_type[c->fn_dcl[c->in_fn[child]]] - TY_REC);
+                do d = params_next(c, &q); while (d != NONE && at--);
+                uint v = d == NONE ? NONE : var_row(c, child, d);
+                if (v != NONE && c->dcl_weight[d] && (c->dcl_var[d] & V_REG) && !c->iv_frame[v] && c->iv_use[v] == v) g.row = v;
+            }
+        }
+        if (g.row != NONE) g.reg = c->iv_reg[g.row];
+        if (!g.reg && result) {
+            uint s = c->in_slot[n] + c->sd[c->lo[t]];
+            g.reg = c->fold[t] & F_XMM ? XMM + 2 + c->sd[c->lo[t]] : is_float(c->ty[t]) || s >= 7 ? 0 : slot_reg[s];
+        }
+        return g;
+    }
+    return g;
+}
+// The row of the variable or piece that node t of instance n just reads, or NONE.
+static uint read_row(constant Ctx *c, uint n, uint t) {
+    uint r = c->role[t];
+    if ((r != N_ID && r != N_DOT) || c->kind[t] == K_VA || !(c->fold[t] & F_GONE) || !c->ld[t] || !is_scalar(c->ty[t]) || is_imm(c, t) || needs_code(value_type(c, t), c->conv[t])) return NONE;
+    if (r == N_DOT) return node_piece(c, n, t);
+    uint d = c->use[t];
+    if ((c->dcl_kind[d] != D_VAR && c->dcl_kind[d] != D_PARAM) || !(c->dcl_var[d] & V_REG)) return NONE;
+    uint v = var_row(c, n, d);
+    return c->iv_frame[v] ? NONE : c->iv_use[v];
+}
 #define GPRS 7
 #define XMMS 10 // xmm6 to xmm15
 PASS(mem_flags, S_IVAR) { c->iv_mem[i] = c->iv_flag[i] != 0; }
@@ -2183,6 +2276,16 @@ PASS(cand_flag, S_IVAR) {
     uint n = c->iv_inst[i], obj = c->iv_obj[i];
     bool piece = i - c->in_var[n] >= c->fn_dcls[c->in_fn[n]], can = piece ? c->iv_ty[i] != TY_NONE && !c->iv_mem[obj] : (c->dcl_var[row_var(c, n, i)] & V_REG) && c->iv_use[i] == i && !c->iv_frame[i];
     c->iv_flag[i] = can && c->iv_weight[i] >= 3; // saving the register costs two instructions
+}
+// iv_self, which is free by now, becomes the first row of ITEM that copies another variable to this one.
+PASS(copy_clear, S_IVAR) { c->iv_self[i] = NONE; }
+PASS(copy_marks, S_ITEM) {
+    uint t = c->it_tok[i], n = c->it_inst[i];
+    if ((t & IT_AFTER) || c->nocode[t]) return;
+    uint from = read_row(c, n, t);
+    if (from == NONE) return;
+    uint to = target_of(c, n, t).row;
+    if (to != NONE && to != from) atomic_min(ATOMIC(c->iv_self[to]), i);
 }
 // Where is a value needed? From its first use, or from storing it as an argument, to its last use. If code may run again, from its
 // declaration to the end of the function, of the block, or of the whole expression and the token after it.
@@ -2203,8 +2306,27 @@ PASS(cand_lives, S_CAND) {
     c->cd_host[i] = c->in_host[n];
     c->cd_lo[i] = base + c->seq[lo] - (lo == s && c->in_up[n] != NONE); // arguments are stored before the function starts
     if (c->iv_last[row] != NONE && (temp || c->dcl_kind[d] == D_VAR)) c->cd_lo[i] = c->iv_first[row];
+    if (!piece && c->dcl_kind[d] == D_PARAM && c->in_up[n] != NONE) { // an argument may be computed where it goes
+        uint up = c->in_up[n], call = c->in_call[n], a = argument(c, call, (c->dcl_loc[d] - 16) / 8 - by_address(c, c->ty[call]));
+        if (!(c->fold[a] & F_GONE)) c->cd_lo[i] = c->in_item[up] + c->seq[c->hi[a]] - c->seq[c->func_tok[c->in_fn[up]]];
+    }
     c->cd_hi[i] = c->iv_last[row] == NONE ? base + c->seq[hi] : max(c->cd_lo[i], c->iv_last[row]);
     c->cd_state[i] = 0;
+    c->cd_from[i] = c->cd_to[i] = NONE;
+    c->iv_flag[row] = i; // from here on
+}
+// A variable may share the register of the one it is a copy of, although both are needed during the copy, if that is the last use
+// of the one and the first of the other. cd_from is then the row of the original, and cd_to that of a copy.
+PASS(cand_copies, S_CAND) {
+    uint row = c->cd_row[i], at = c->iv_self[row];
+    if (at == NONE) return;
+    uint t = c->it_tok[at], n = c->it_inst[at], from = read_row(c, n, t), j = c->iv_flag[from];
+    if (j >= COUNT(c->st, S_CAND) || c->cd_row[j] != from || c->cd_host[j] != c->cd_host[i] || is_float(c->iv_ty[from]) != is_float(c->iv_ty[row])) return;
+    Target g = target_of(c, n, t);
+    uint p = c->parent[g.t], first = p != NONE && c->role[p] == N_ASSIGN ? c->lo[p] : p == NONE ? c->lo[g.t] - 1 : c->lo[g.t];
+    if (c->cd_lo[i] < c->in_item[g.n] + c->seq[first] - c->seq[c->func_tok[c->in_fn[g.n]]] || c->cd_hi[j] > use_end(c, n, t)) return;
+    c->cd_from[i] = j;
+    atomic_min(ATOMIC(c->cd_to[j]), i);
 }
 PASS(cand_range, S_CAND) {
     uint n = COUNT(c->st, S_CAND), host = c->cd_host[i], a = 0, b = i;
@@ -2223,16 +2345,20 @@ PASS(cand_round, S_CAND) {
     if (c->cd_state[i]) return;
     uint first = c->cd_first[i], end = min(c->cd_end[i], first + MOST_CANDS), row = c->cd_row[i], weight = c->iv_weight[row], lo = c->cd_lo[i], hi = c->cd_hi[i], used = 0;
     bool x = is_float(c->iv_ty[row]), waits = false;
-    uint all = x ? XMMS : GPRS - min(c->hs_slots[c->cd_host[i]], (uint)GPRS), full = (1u << all) - 1;
+    uint wanted = 0, all = x ? XMMS : GPRS - min(c->hs_slots[c->cd_host[i]], (uint)GPRS), full = (1u << all) - 1;
     for (uint j = first; j < end && used != full; j++) {
         if (c->cd_lo[j] > hi || c->cd_hi[j] < lo || j == i) continue;
         uint other = c->cd_row[j], w = c->iv_weight[other], state = c->cd_state[j];
         if (w < weight || (w == weight && j > i) || is_float(c->iv_ty[other]) != x) continue;
+        bool shares = c->cd_from[i] == j || c->cd_from[j] == i;
         if (!state || state >> 8 >= arg) waits = true;
-        else if ((state & 255) > 1) used |= 1u << ((state & 255) - 2);
+        else if ((state & 255) > 1) *(shares ? &wanted : &used) |= 1u << ((state & 255) - 2);
     }
     if (i >= end || used == full) c->cd_state[i] = arg << 8 | 1;
-    else if (!waits) c->cd_state[i] = arg << 8 | (2 + popcount(~used & (used + 1) ? (~used & (used + 1)) - 1 : 0));
+    else if (!waits) {
+        uint free = wanted & ~used ? wanted & ~used : ~used; // the lowest one
+        c->cd_state[i] = arg << 8 | (2 + popcount((free & -free) - 1));
+    }
 }
 PASS(cand_done, S_CAND) {
     uint state = c->cd_state[i] & 255, row = c->cd_row[i], f = c->cd_host[i];
@@ -2240,6 +2366,30 @@ PASS(cand_done, S_CAND) {
     bool x = is_float(c->iv_ty[row]);
     c->iv_reg[row] = x ? XMM + 4 + state : slot_reg[8 - state];
     atomic_max(x ? ATOMIC(c->fn_xmms[f]) : ATOMIC(c->fn_gprs[f]), state - 1);
+}
+
+// it_home is the register in which node t computes its value, if that is where the value goes anyway; else 0. in_home is that of an
+// instance's result.
+PASS(node_homes, S_ITEM) {
+    uint t = c->it_tok[i], n = c->it_inst[i], home = 0;
+    if (!(t & IT_AFTER) && !c->nocode[t] && c->role[t] > N_SEP && !(c->fold[t] & (F_GONE | F_FLAGS | F_JUMPS | F_UNUSED))) {
+        uint r = c->role[t], as = c->conv[t] != TY_NONE ? c->conv[t] : value_type(c, t);
+        if (r != N_GROUP && r != N_COLON && r != N_ARG && is_scalar(as)) {
+            home = target_of(c, n, t).reg;
+            if (home && is_float(as) != (home >= XMM)) home = 0;
+        }
+    }
+    c->it_home[i] = home;
+}
+PASS(result_homes, S_INST) {
+    uint up = c->in_up[i], call = c->in_call[i];
+    c->in_home[i] = 0;
+    if (up == NONE || !is_scalar(c->ty[call]) || (c->fold[call] & (F_UNUSED | F_GONE)) || needs_code(value_type(c, call), c->conv[call])) return;
+    Target g = target_of(c, up, call);
+    uint s = c->in_slot[up] + c->sd[c->lo[call]];
+    bool x = is_float(c->ty[call]);
+    if (!g.reg) g.reg = c->fold[call] & F_XMM ? XMM + 2 + c->sd[c->lo[call]] : x || s >= 7 ? 0 : slot_reg[s];
+    c->in_home[i] = g.reg && x == (g.reg >= XMM) ? g.reg : 0;
 }
 
 // arg 0 measures each row's code into it_len, which is in the order of the code; arg 1 writes it. In between, for rows with jumps

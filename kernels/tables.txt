@@ -107,7 +107,7 @@ TOK    uint   pl_dcl pl_off eff nest
 SITE   uint   si_tok
 # A copy of a function's code: its own, or one inlined at in_call of instance in_up. in_host is the FUNC row whose frame it uses
 INST   uint   in_host in_fn in_up in_call in_item in_var in_slot in_frame in_nest in_result in_obj
-INST   uchar  in_hidden
+INST   uchar  in_hidden in_home
 # The variables of each instance, then the pieces of its structs. iv_use is the row of the one that it really is; iv_frame marks
 # parameters at a known place in memory. iv_obj is the first piece of a struct variable, for a piece of its own struct
 IVAR   uint   iv_inst iv_use iv_loc iv_off iv_weight iv_ty iv_obj iv_owner iv_self iv_flag
@@ -115,10 +115,11 @@ IVAR   uint   iv_inst iv_use iv_loc iv_off iv_weight iv_ty iv_obj iv_owner iv_se
 IVAR   uint   iv_nest iv_first iv_last
 IVAR   uchar  iv_reg iv_frame iv_mem
 # Rows of IVAR that want a register, and the rows of ITEM between which they need it
-CAND   uint   cd_row cd_host cd_lo cd_hi cd_first cd_end cd_state
+CAND   uint   cd_row cd_host cd_lo cd_hi cd_first cd_end cd_state cd_from cd_to
 # The tokens of each instance, in the order of the code
 ITEM   uint   it_tok it_inst self_len exit_len it_tmp it_flag it_brief
 # it_at is the place of a row in the code; it_len and off are by place. JROW lists the rows with jumps
 ITEM   uint   it_at it_len off
+ITEM   uchar  it_home
 JROW   uint   jr_row
 OUT    uchar  out

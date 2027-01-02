@@ -1,6 +1,6 @@
 # arccc: a C compiler that runs on the GPU
 
-Status: draft 2, 2027-01-01. Milestones 0 to 12 are done, and 13 up to 13.7.
+Status: draft 2, 2027-01-02. Milestones 0 to 12 are done, and 13 up to 13.8.
 
 Statements marked **[tested]** were checked on the target machine (see [Evidence](#13-evidence)).
 Statements marked **[estimate]** are reasoning, and need measuring before we rely on them.
@@ -472,6 +472,14 @@ structs passed by address. Slots take the preserved integer registers from the f
 of their instance. A member is then used like any other variable, and copies go member by member. If anything needs the address of the whole struct, such
 as a call that is not inlined, `row_uses` marks it, and all of it stays in memory. Its place in the frame is the same either way.
 
+**Values computed where they go.** A value that is only assigned to a variable or a member in a register, initialises one, or is an argument stored in one, is
+computed in that register instead of in its slot (`target_of`, `node_homes`). The result of an inlined call goes to where the value of the call goes, through
+any number of calls, and each `return` puts it there (`result_homes`). If the right operand of an operator needs that register, the result goes through a scratch register.
+
+**Copies that share a register.** In `a = b`, both values are needed during the copy, so their ranges overlap by that much. If it is the last use of `b` and the
+first of `a`, they may still share a register (`cand_copies`), and the copy needs no code. `cand_round` prefers such a register if it is free. Only the first
+copy to a variable counts.
+
 **Conditions.** `&&`, `||` and `!` that only decide where an `if`, a loop or `?:` goes make no value. Each operand jumps straight to where the whole condition
 leads if it decides that (`condition_exit`). `sqrt` is a single instruction, since `math_errhandling` says that it does not set `errno`.
 
@@ -586,6 +594,8 @@ correctly, but declare things with language extensions that the parser does not 
 | M13.5 | Small functions inlined | |
 | M13.6 | Members of small structs in registers; registers shared by lifetime; conditions without values | |
 | M13.7 | Loops tested at the bottom, short jumps, arithmetic with constants, elements of arrays as operands | |
+| M13.8 | Values computed where they go, copies that share a register | |
+| M13.9 | Repeated expressions reused, fixed work moved out of loops | |
 
 M0 to M12 are done:
 
@@ -612,6 +622,9 @@ M0 to M12 are done:
   - Constant expressions are worked out with the default rounding, whatever `fesetround` says.
 - **M13.7** also fixed an endless loop: a `return` that ended both a loop's body and its function, as in `while (n) return n; }`, went on with the loop.
   The random programs had no such functions. Now they do, and they divide by constants and use loop variables as indexes.
+- **M13.8** was going to be what is now M13.9. A profile of the ray tracer showed that 41% of the instructions in its hottest code were copies between registers
+  and 3% worked out addresses, so copies came first. 30% are still copies. Some floating-point values also go through integer registers, where an inlined call
+  comes between a value and its use.
 - **Left out:** threads, atomics, complex numbers, and decimal floating point, which C23 makes optional.
 
 M1 uses deliberately minimal versions of each stage. Its purpose is to prove the whole path early,
@@ -647,7 +660,7 @@ including writing a PE file from the GPU.
 | Expansion is parallel | 23.5 MB, 200,000 functions, one macro call each | 83 ms of GPU time, 5 ms of it expansion |
 | M8 compiles 64 MiB in one submission | 2,364 different random programs in one file of 66,883,509 bytes | Same output as Clang; 257 ms of GPU time, longest pass 26 ms, 0.84 s in all. Clang `-O0` took 28.5 s |
 | M13 still compiles that much quickly | 2,222 such programs, 65,982,641 bytes | Same output; 391 ms of GPU time, longest pass 37 ms, 0.99 s in all. Clang `-O0` took 23.8 s |
-| Too little GPU memory is slow, not fatal | 2,456 programs, 66,992,430 bytes, with 2 GiB of the GPU in use by the desktop | M13.6 took 0.9 to 1.6 s of GPU time, and M13.7 at first 3.0 s, nearly all in `gen_code`. With memory shared as in 4.8, 450 to 620 ms. At 32 MiB, M13.7 takes 233 ms and M13.6 197 |
+| Too little GPU memory is slow, not fatal | 2,456 programs, 66,992,430 bytes, with 2 GiB of the GPU in use by the desktop | M13.6 took 0.9 to 1.6 s of GPU time, and M13.7 at first 3.0 s, nearly all in `gen_code`. With memory shared as in 4.8, 450 to 620 ms. At 32 MiB, M13.7 takes 233 ms and M13.6 197. M13.8 takes 466 ms and 238 ms |
 | Empty passes cost time | `spheres.c`, three attempts of 933 passes each | 4 ms of GPU time in 24 to 30 ms: about 25 µs between passes, even if they have nothing to do. Attempts that only look for headers now stop after the preprocessor, and attempts use the same table memory again: 150 ms in all instead of 200 |
 | M8 loads headers quickly | `windows.h`, 276,862 tokens | 251 ms of GPU time for the last attempt, after 13 attempts of 1 to 6 ms. In M7 about a dozen attempts each repeated the walk, at up to 352 ms |
 | Calls in kernels are unsafe | `ex_types` with calls, on two inputs | Every lane reached the end of the kernel, yet the pass never completed, with either of two Intel compiler versions. Without calls, both inputs work. The hardware cause is not known |
